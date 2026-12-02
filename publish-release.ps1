@@ -96,38 +96,44 @@ function ConvertTo-CSharpStringLiteral([string]$Text) {
 }
 
 function Get-GitCredentialToken {
-    $psi = [Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = 'git'
-    $psi.Arguments = 'credential fill'
-    $psi.WorkingDirectory = $repoRoot
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $psi.EnvironmentVariables['GCM_INTERACTIVE'] = 'never'
-    $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+    $payload = [Text.Encoding]::ASCII.GetBytes("protocol=https" + [char]10 + "host=github.com" + [char]10 + [char]10)
+    foreach ($gitSubArgs in @('credential-manager get', 'credential fill')) {
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = 'git'
+        $psi.Arguments = $gitSubArgs
+        $psi.WorkingDirectory = $repoRoot
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables['GCM_INTERACTIVE'] = 'never'
+        $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
 
-    $proc = [Diagnostics.Process]::Start($psi)
-    try {
-        $proc.StandardInput.Write("protocol=https`nhost=github.com`n`n")
-        $proc.StandardInput.Close()
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $null = $proc.StandardError.ReadToEnd()
-        if (!$proc.WaitForExit(10000)) {
-            try { $proc.Kill() } catch {}
-            return $null
-        }
-        if ($proc.ExitCode -ne 0) { return $null }
-        foreach ($line in ($stdout -split "`r?`n")) {
-            if ($line -match '^password=(.+)$') {
-                return $Matches[1].Trim()
+        $proc = $null
+        try {
+            $proc = [Diagnostics.Process]::Start($psi)
+            $proc.StandardInput.BaseStream.Write($payload, 0, $payload.Length)
+            $proc.StandardInput.BaseStream.Close()
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $null = $proc.StandardError.ReadToEnd()
+            if (!$proc.WaitForExit(10000)) {
+                try { $proc.Kill() } catch {}
+                continue
             }
+            if ($proc.ExitCode -ne 0) { continue }
+            foreach ($line in ($stdout -split "`r?`n")) {
+                if ($line -match '^password=(.+)$') {
+                    return $Matches[1].Trim()
+                }
+            }
+        } catch {
+            continue
+        } finally {
+            if ($proc) { $proc.Dispose() }
         }
-        return $null
-    } finally {
-        $proc.Dispose()
     }
+    return $null
 }
 
 function Get-GitHubHeaders([string]$Token) {
@@ -394,7 +400,15 @@ if (!$BuildOnly -and !$DryRun) {
 }
 
 if ($DryRun) {
-    Write-Step 'DryRun 预演检查通过'
+    Write-Step 'DryRun 预演检查'
+    $dryAuth = Resolve-PublishAuth -Owner $slug.Owner -Repo $slug.Repo
+    if ($dryAuth.Mode -eq 'gh') {
+        Write-Ok 'GitHub 发布凭证就绪: GitHub CLI (gh)'
+    } elseif ($dryAuth.Mode -eq 'api') {
+        Write-Ok "GitHub 发布凭证就绪: $($dryAuth.Source)（全自动创建 Release 并上传附件）"
+    } else {
+        Write-Warn '当前环境未检测到可用 GitHub API 凭证（实际发布时可输入 Token 或回退到网页上传）。'
+    }
     Write-Ok "版本号 ($Version)、更新说明、Git 分支 ($branchName) 与脚本路径均正常。未修改任何文件。"
     exit 0
 }
