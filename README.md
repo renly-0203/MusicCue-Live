@@ -42,6 +42,6 @@ C#、WinForms、.NET Framework、Win32 全局热键，及 Windows 媒体会话�
 
 在主窗口右上角选择 **设置 → 检查更新**。发现新版时可阅读更新说明，再选择 **下载并更新**。程序会核对安装包字节数、SHA-256 与程序集版本，之后在当前目录覆盖更新并重启。`data\`、快捷方式和开机自启设置都会保留。便携版继续按便携方式运行。
 
-发布者运行 `build-installer.ps1 -Version 1.0.0 -Notes "更新说明"`，将生成的 `MusicCueLive-Setup.exe` 和 `update.json` 一起上传到同一个 GitHub 正式 Release，并将该 Release 设为 Latest。若对安装包签名或重新编译，请以最终上传的字节重新计算 SHA-256 和大小。
+发布者可直接双击 `发布新版.bat`（或运行 `.\publish-release.ps1`），按提示输入新版本号与更新说明，即可自动完成修改版本号、编译打包到 `output\`、提交推送代码与标签，并发布到 GitHub Latest Release（自动上传 `MusicCueLive-Setup.exe` 与 `update.json`）。若仅需本地修改后编译测试，可双击 `一键编译.bat` 或运行 `.\build-installer.ps1`，产物统一输出至 `output\`（便携版位于 `output\portable\`，安装包和更新清单位于 `output\`）。若对安装包签名或重新编译，请以最终上传的字节重新计算 SHA-256 和大小。
 
 手动静默覆盖可运行 `MusicCueLive-Setup.exe --update-dir "D:\App\MusicCueLive" --launch`。目标必须是现有的程序目录，`--launch` 用于更新后启动。若 Windows 拒绝写入当前安装的卸载登记，程序文件仍会更新，Windows 应用列表可能继续显示旧版本号。

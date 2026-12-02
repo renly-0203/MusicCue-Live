@@ -1,4 +1,6 @@
 # Build outputs & installers
+output/
+installer-build-*/
 *.exe
 *.pdb
 *.tmp
