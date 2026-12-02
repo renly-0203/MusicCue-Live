@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">MusicCue</title>
+  <defs>
+    <radialGradient id="bg" cx="36%" cy="22%" r="86%">
+      <stop stop-color="#222733"/>
+      <stop offset="1" stop-color="#11141B"/>
+    </radialGradient>
+    <linearGradient id="key" x2="0" y2="1">
+      <stop stop-color="#465061"/>
+      <stop offset="1" stop-color="#2C3341"/>
+    </linearGradient>
+    <linearGradient id="cue" x2="0" y2="1">
+      <stop stop-color="#FF4D4F"/>
+      <stop offset="1" stop-color="#FF7849"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="511" height="511" rx="112" fill="url(#bg)" stroke="#FFF" stroke-width="1" stroke-opacity=".16"/>
+  <rect x="90" y="108" width="332" height="314" rx="74" fill="#0C0F15"/>
+  <rect x="90" y="90" width="332" height="312" rx="74" fill="url(#key)"/>
+  <rect x="154" y="174" width="40" height="164" rx="20" fill="url(#cue)"/>
+  <path d="M224 177Q224 158 241 168L345 241Q367 256 345 271L241 344Q224 354 224 335Z" fill="#FFF"/>
+</svg>

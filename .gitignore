@@ -1,0 +1,29 @@
+# Build outputs & installers
+*.exe
+*.pdb
+*.tmp
+*.zip
+update.json
+bin/
+obj/
+dist/
+
+# Runtime user data
+data/
+MusicCue.bindings.xml
+MusicCue.audio-routing.xml
+MusicCue.disabled-shortcuts.txt
+MusicCue.preferences.xml
+MusicCue.settings.xml
+MusicCue.xml
+
+# Copied runtime DLLs in root (keep deps/*.dll)
+/NAudio.Core.dll
+/NAudio.Wasapi.dll
+
+# IDE & OS
+.vs/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
