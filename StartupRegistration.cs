@@ -8,6 +8,30 @@ internal static class StartupRegistration
     internal const string Name = "MusicCueLive";
     internal static string Command(string executable, bool tray) { return "\"" + executable + "\"" + (tray ? " --tray" : ""); }
 
+    internal sealed class Entry
+    {
+        internal readonly object Value;
+        internal readonly RegistryValueKind Kind;
+        internal string Command { get { return Value as string; } }
+
+        internal Entry(object value, RegistryValueKind kind) { Value = value; Kind = kind; }
+    }
+
+    internal static Entry Capture()
+    {
+        using (var run = Registry.CurrentUser.OpenSubKey(RunPath))
+        {
+            object value = run == null ? null : run.GetValue(Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            return new Entry(value, value == null ? RegistryValueKind.None : run.GetValueKind(Name));
+        }
+    }
+
+    internal static void Restore(Entry entry)
+    {
+        if (entry.Value == null) Set(null, false, false);
+        else using (var run = Registry.CurrentUser.CreateSubKey(RunPath)) run.SetValue(Name, entry.Value, entry.Kind);
+    }
+
     internal static string Current()
     {
         using (var run = Registry.CurrentUser.OpenSubKey(RunPath))

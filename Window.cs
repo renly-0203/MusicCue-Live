@@ -8,8 +8,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Windows.Media.Control;
-using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
-using Playback = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
 internal static class Program
 {
@@ -116,18 +114,20 @@ internal sealed partial class CueWindow : Form
     private readonly System.Windows.Forms.Timer holdTimer = new System.Windows.Forms.Timer { Interval = 15 };
     private readonly Dictionary<int, PlaybackRequest> held = new Dictionary<int, PlaybackRequest>();
     private readonly string settingsDirectory;
+    private readonly Func<AudioUrlImporter> createAudioImporter;
     private AudioRouting routing;
     private SystemMedia external;
     private readonly Queue<PlaybackRequest> requests = new Queue<PlaybackRequest>();
     private readonly NotifyIcon trayIcon;
     private readonly ContextMenuStrip trayMenu;
     private event Action<Cue, CueException> PreviewFailed;
-    private Session activeSession;
-    private Cue activeCue;
-    private EndWatch endWatch;
+    private readonly List<PausedExternalSession> suspendedExternal = new List<PausedExternalSession>();
+    private readonly List<PausedExternalSession> rollbackExternal = new List<PausedExternalSession>();
+    private int externalGeneration;
+    private bool resumeQueued;
     private int nextId = 1;
-    private bool busy, checkingEnd, exiting;
-    private bool editing, configuringAudio, confirmingRemoval;
+    private bool busy, pollingAudio, exiting;
+    private bool editing, confirmingRemoval;
     private bool startupCompleted, shutdownPending;
     private PlaybackRequest applyingPlayback;
 
@@ -147,10 +147,13 @@ internal sealed partial class CueWindow : Form
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr window, int id);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
 
-    internal CueWindow(string directory, bool test)
+    internal CueWindow(string directory, bool test) : this(directory, test, null) { }
+
+    internal CueWindow(string directory, bool test, Func<AudioUrlImporter> createAudioImporter)
     {
         store = new CueStore(directory);
         settingsDirectory = directory;
+        this.createAudioImporter = createAudioImporter;
         preferences = AppPreferences.Load(directory);
         routing = AudioRouting.Load(directory);
         local.SetRouting(routing);
@@ -159,7 +162,6 @@ internal sealed partial class CueWindow : Form
         BuildStudioUi();
         trayMenu = new StudioContextMenu(false);
         DarkScrollPanel.TrackMenu(trayMenu);
-        DarkScrollPanel.TrackMenu(studioSettingsMenu);
         trayMenu.Items.Add("打开设置", null, (sender, args) => OpenSettings());
         trayMenu.Items.Add("停止播放", null, async (sender, args) => await HandleTrayAction(StopRequested));
         trayMenu.Items.Add(new ToolStripSeparator());
@@ -173,12 +175,12 @@ internal sealed partial class CueWindow : Form
         trayIcon.MouseClick += OnTrayMouseClick;
         trayIcon.MouseDoubleClick += (sender, args) => { if (args.Button == MouseButtons.Left) OpenSettings(); };
 
-        timer.Tick += async (sender, args) => await Poll();
+        timer.Tick += (sender, args) => Poll();
         holdTimer.Tick += (sender, args) => PollHoldKeys();
         local.Finished += failure =>
         {
-            if (activeSession == null) activeCue = null;
             SetStatus(failure == null ? "片段播放完毕。" : failure.Message, failure != null);
+            ScheduleResumeIfIdle();
         };
         local.PlaybackFailed += (cue, error) => { if (PreviewFailed != null) PreviewFailed(cue, error); };
         SetStatus("点「添加本地音频」或拖入 MP3 / WAV / M4A / FLAC 等音频。", false);
@@ -186,9 +188,12 @@ internal sealed partial class CueWindow : Form
         Shown += (sender, args) => CompleteStartup(test);
         FormClosing += (sender, args) =>
         {
-            if (studioSettingsMenu.Visible) studioSettingsMenu.Close();
             SaveWindowPreferences();
-            if (args.CloseReason != CloseReason.UserClosing || exiting) return;
+            if (args.CloseReason != CloseReason.UserClosing || exiting)
+            {
+                DiscardSuspendedExternal();
+                return;
+            }
             args.Cancel = true;
             Hide();
         };
@@ -197,7 +202,6 @@ internal sealed partial class CueWindow : Form
             trayIcon.Visible = false;
             trayIcon.Dispose();
             trayMenu.Dispose();
-            studioSettingsMenu.Dispose();
             studioTimer.Dispose();
             dropLeaveTimer.Dispose();
             preferencesTimer.Dispose();
@@ -233,6 +237,7 @@ internal sealed partial class CueWindow : Form
     {
         if (shutdownPending || exiting) return;
         shutdownPending = true;
+        DiscardSuspendedExternal();
         trayMenu.Enabled = false;
         local.Stop();
         CancelPendingStarts();
@@ -255,6 +260,8 @@ internal sealed partial class CueWindow : Form
     internal void ExitApplication()
     {
         exiting = true;
+        DiscardSuspendedExternal();
+        CancelPendingStarts();
         local.Stop();
         Close();
     }
@@ -263,7 +270,7 @@ internal sealed partial class CueWindow : Form
     {
         try { await action(); }
         catch (CueException e) { SetStatus(e.Message, true); }
-        catch (Exception) { SetStatus("无法控制播放器，请检查播放器状态。", true); }
+        catch (Exception) { SetStatus("操作失败，请检查音频文件和设置。", true); }
     }
 
 
@@ -275,15 +282,17 @@ internal sealed partial class CueWindow : Form
 
     private void RestoreBindings()
     {
-        int invalid = 0, conflicts = 0, missing = 0;
+        int invalid = 0, conflicts = 0, missing = 0, legacyExternal = 0;
+        bool readFailed = false;
         try
         {
             foreach (var cue in store.Load())
             {
+                if (cue != null && string.IsNullOrWhiteSpace(cue.LocalFile)) { legacyExternal++; continue; }
                 try { Validate(cue, checkReserved: false, allowUnassigned: true); }
                 catch (CueException) { invalid++; continue; }
                 int id = AllocateId();
-                if (cue.LocalFile != null && !File.Exists(cue.LocalFile)) missing++;
+                if (!File.Exists(cue.LocalFile)) missing++;
                 else if (cue.Key != 0 && !IsUserDisabled(cue))
                 {
                     if (!enabled.Any(other => SameKey(cue, bindings[other])) && Register(id, cue)) enabled.Add(id);
@@ -292,14 +301,18 @@ internal sealed partial class CueWindow : Form
                 bindings.Add(id, cue);
             }
         }
-        catch (Exception) { SetStatus("无法读取快捷键配置。请检查程序所在目录的设置文件。", true); }
+        catch (Exception) { readFailed = true; }
         RefreshList(0);
-        if (conflicts + invalid + missing > 0)
-            SetStatus("有绑定未能启用，请检查列表。快捷键冲突 " + conflicts + " · 文件缺失 " + missing + " · 无效配置 " + invalid, true);
+        if (readFailed) { SetStatus("无法读取快捷键配置。请检查程序所在目录的设置文件。", true); return; }
+        string notice = legacyExternal > 0 ? "已跳过 " + legacyExternal + " 条旧版外部播放器绑定，请改用「添加本地音频」。" : "";
+        bool hasIssues = conflicts + invalid + missing > 0;
+        if (hasIssues)
+            notice += (notice.Length > 0 ? "  " : "") + "有绑定未能启用。快捷键冲突 " + conflicts + " · 文件缺失 " + missing + " · 无效配置 " + invalid;
+        if (notice.Length > 0) SetStatus(notice, hasIssues);
         else if (bindings.Count > 0) SetStatus("已启用 " + enabled.Count + " 条快捷键。", false);
     }
 
-    private bool CanDropAudio { get { return Enabled && !exiting && !recording && !editing && !configuringAudio && !confirmingRemoval && !changingPanic; } }
+    private bool CanDropAudio { get { return Enabled && !exiting && !shutdownPending && !recording && !editing && !confirmingRemoval && !openingSettings && !importingUrl; } }
 
     private void OnAudioDragEnter(object sender, DragEventArgs e)
     {
@@ -333,7 +346,7 @@ internal sealed partial class CueWindow : Form
         // Let the shell finish the OLE drop before entering the modal message loop.
         BeginInvoke(new Action(async () => {
             if (!CanDropAudio) return;
-            if (files.Length == 1) await HandleTrayAction(() => Edit(0, true, files[0]));
+            if (files.Length == 1) await HandleTrayAction(() => Edit(0, files[0]));
             else await HandleTrayAction(() => SerializePlayback(() => ImportAudioBatch(files, skipped)));
         }));
     }
@@ -382,45 +395,95 @@ internal sealed partial class CueWindow : Form
         return Task.FromResult(0);
     }
 
-    private async Task Edit(int id, bool? sourceLocal, string initialFile = null)
+    private Task Edit(int id, string initialFile = null)
     {
-        if (editing || configuringAudio || confirmingRemoval || exiting) return;
+        ShowCueEditor(id, initialFile, null);
+        return Task.CompletedTask;
+    }
+
+    private DialogResult ShowCueEditor(int id, string initialFile, AudioImportResult imported)
+    {
+        if (editing || confirmingRemoval || openingSettings || exiting || shutdownPending || IsDisposed || (importingUrl && imported == null))
+            return DialogResult.Cancel;
+        Cue previous = null;
+        if (id != 0 && !bindings.TryGetValue(id, out previous)) return DialogResult.Cancel;
         editing = true;
-        try { await EditCore(id, sourceLocal, initialFile); }
+        try
+        {
+            using (var dialog = new CueEditor(previous, SuggestedKey(), initialFile,
+                imported == null ? null : imported.DisplayName, imported == null ? null : imported.Waveform))
+            {
+                dialog.Submit = draft => Commit(draft, id);
+                dialog.Preview = Preview;
+                dialog.StopPreview = StopPreview;
+                dialog.IsPreviewPlaying = local.IsPlayingCue;
+                dialog.RecordState = SuspendHotkeysForRecording;
+                dialog.CheckConflict = (mods, key) => CheckShortcut(id, mods, key);
+                PreviewFailed += dialog.ShowPreviewFailure;
+                try { return dialog.ShowDialog(this); }
+                finally
+                {
+                    PreviewFailed -= dialog.ShowPreviewFailure;
+                    SuspendHotkeysForRecording(false);
+                }
+            }
+        }
         finally { editing = false; }
     }
 
-    private async Task EditCore(int id, bool? sourceLocal, string initialFile)
+    private async Task ImportAudioUrl()
     {
-        Cue previous = id == 0 ? null : bindings[id];
-        bool isLocal = sourceLocal ?? !string.IsNullOrEmpty(previous.LocalFile);
-        var tracks = new List<TrackState>();
-        string initialFeedback = null;
-        if (!isLocal)
+        if (importingUrl || editing || openingSettings || confirmingRemoval || exiting || shutdownPending || IsDisposed) return;
+        importingUrl = true;
+        SetDropHint(false);
+        try
         {
-            var scan = await ScanExternalPlayers();
-            tracks = scan.Tracks;
-            if (tracks.Count == 0) initialFeedback = scan.Feedback;
-        }
-        if (IsDisposed || exiting) return;
-        using (var dialog = new CueEditor(previous, isLocal, tracks, SuggestedKey(), initialFile))
-        {
-            dialog.Submit = draft => Commit(draft, id);
-            dialog.Preview = Preview;
-            dialog.StopPreview = StopPreview;
-            dialog.IsPreviewPlaying = IsPlayingCue;
-            dialog.ScanPlayers = ScanExternalPlayers;
-            dialog.RecordState = SuspendHotkeysForRecording;
-            dialog.CheckConflict = (mods, key) => CheckShortcut(id, mods, key);
-            if (initialFeedback != null) dialog.Shown += (sender, e) => dialog.ShowFeedback(initialFeedback);
-            PreviewFailed += dialog.ShowPreviewFailure;
-            try { dialog.ShowDialog(this); }
-            finally
+            AudioImportResult downloaded;
+            using (var dialog = new AudioUrlImportDialog(settingsDirectory, createAudioImporter))
             {
-                PreviewFailed -= dialog.ShowPreviewFailure;
-                SuspendHotkeysForRecording(false);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                downloaded = dialog.Result;
+            }
+            if (downloaded != null) await EditImportedAudio(downloaded);
+        }
+        finally { importingUrl = false; }
+    }
+
+    private async Task EditImportedAudio(AudioImportResult imported)
+    {
+        bool saved = false;
+        Task cleanup = Task.CompletedTask;
+        try { saved = ShowCueEditor(0, imported.FilePath, imported) == DialogResult.OK; }
+        finally
+        {
+            if (!saved)
+            {
+                if (!IsDisposed && !exiting && !shutdownPending)
+                    cleanup = SerializePlayback(() => DeleteUnusedImport(imported.FilePath));
+                else cleanup = DeleteUnusedImport(imported.FilePath);
             }
         }
+        await cleanup;
+    }
+
+    private static bool HasAudioPath(Cue cue, string path)
+    {
+        return cue != null && cue.LocalFile != null &&
+            string.Equals(Path.GetFullPath(cue.LocalFile), path, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task DeleteUnusedImport(string path)
+    {
+        // The preview may still be draining after the editor asked it to stop.
+        for (int attempt = 0; ; attempt++)
+        {
+            if (bindings.Values.Any(cue => HasAudioPath(cue, path))) return;
+            try { File.Delete(path); return; }
+            catch (IOException) { if (attempt == 24) break; }
+            catch (UnauthorizedAccessException) { break; }
+            await Task.Delay(50);
+        }
+        SetStatus("无法清理未使用的导入音频。", true);
     }
 
     private uint SuggestedKey()
@@ -433,16 +496,16 @@ internal sealed partial class CueWindow : Form
     internal async Task<int> Commit(Cue draft, int id)
     {
         int result = 0;
-        await SerializePlayback(async () => { result = await CommitCore(draft, id); });
+        await SerializePlayback(() => { result = CommitCore(draft, id); return Task.CompletedTask; });
         return result;
     }
 
-    private async Task<int> CommitCore(Cue draft, int id)
+    private int CommitCore(Cue draft, int id)
     {
         Validate(draft);
         if (IsPanicChord(draft.Modifiers, draft.Key)) throw new CueException("此快捷键已用于全局急停。");
         if (bindings.Any(pair => pair.Key != id && SameKey(pair.Value, draft)))
-            throw new CueException("这组快捷键已绑定其他歌曲，请换一组。 ");
+            throw new CueException("这组快捷键已绑定其他音频，请换一组。 ");
         Cue previous = id == 0 ? null : bindings[id];
         int registrationId = id == 0 ? AllocateId() : id;
         bool wasEnabled = enabled.Contains(registrationId);
@@ -451,7 +514,7 @@ internal sealed partial class CueWindow : Form
         bool shouldEnable = previous == null || keyChanged || !IsUserDisabled(previous);
         string oldKey = previous == null ? null : Shortcut(previous);
         string newKey = Shortcut(draft);
-        if (previous != null) await StopBindingPlayback(id, previous);
+        if (previous != null) StopBindingPlayback(id, previous);
 
         bool registrationChanged = wasEnabled != shouldEnable || (wasEnabled && keyChanged);
         if (registrationChanged && wasEnabled)
@@ -505,27 +568,27 @@ internal sealed partial class CueWindow : Form
         return registrationId;
     }
 
-    internal Task RemoveBinding(int id) { return SerializePlayback(() => RemoveBindingCore(id)); }
+    internal Task RemoveBinding(int id) { return SerializePlayback(() => { RemoveBindingCore(id); return Task.CompletedTask; }); }
 
     private async Task ConfirmRemoveBinding(int id)
     {
         Cue cue;
-        if (confirmingRemoval || !bindings.TryGetValue(id, out cue)) return;
+        if (confirmingRemoval || editing || openingSettings || importingUrl || exiting || shutdownPending || !bindings.TryGetValue(id, out cue)) return;
         confirmingRemoval = true;
         try
         {
-            using (var dialog = new RemoveCueDialog(cue, IsPlayingCue(cue)))
+            using (var dialog = new RemoveCueDialog(cue, local.IsPlayingCue(cue)))
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
             await RemoveBinding(id);
         }
         finally { confirmingRemoval = false; }
     }
 
-    private async Task RemoveBindingCore(int id)
+    private void RemoveBindingCore(int id)
     {
         Cue cue;
         if (!bindings.TryGetValue(id, out cue)) return;
-        await StopBindingPlayback(id, cue);
+        StopBindingPlayback(id, cue);
         string chord = Shortcut(cue);
         bool wasDisabled = !bindings.Any(pair => pair.Key != id && SameKey(pair.Value, cue)) && disabledShortcuts.Remove(chord);
         if (wasDisabled)
@@ -566,7 +629,6 @@ internal sealed partial class CueWindow : Form
     internal static string SongName(Cue cue)
     {
         if (!string.IsNullOrWhiteSpace(cue.Name)) return cue.Name.Trim();
-        if (cue.LocalFile == null) return cue.Track.SongLabel;
         string stem = Path.GetFileNameWithoutExtension(cue.LocalFile);
         return string.IsNullOrWhiteSpace(stem) ? Path.GetFileName(cue.LocalFile) : stem;
     }
@@ -574,25 +636,32 @@ internal sealed partial class CueWindow : Form
     internal static void Validate(Cue cue, bool checkReserved = true, bool allowUnassigned = false)
     {
         if (cue == null) throw new CueException("这条设置无效，请重新添加。");
-        if (cue.LocalFile != null)
-        {
-            if (!Path.IsPathRooted(cue.LocalFile) || !LocalPlayer.Supports(cue.LocalFile)) throw new CueException(AudioFileDrop.Unsupported);
-        }
-        else if (cue.Track == null || string.IsNullOrWhiteSpace(cue.Track.App) || string.IsNullOrWhiteSpace(cue.Track.Title))
-            throw new CueException("请选择要绑定的播放器歌曲。");
-        if (cue.FollowPlayerPosition && (cue.LocalFile != null || cue.StartMilliseconds != 0 || cue.StopMilliseconds.HasValue))
-            throw new CueException("直接播放跟随播放器进度，不能设置起止时间。");
-        if (cue.LocalFile == null && cue.Track.SessionOnly && !cue.FollowPlayerPosition)
-            throw new CueException("未读取到歌曲信息，请选择「直接播放」。");
+        if (!IsAbsoluteAudioPath(cue.LocalFile) || !LocalPlayer.Supports(cue.LocalFile))
+            throw new CueException("请选择有效的本地音频绝对路径。" + AudioFileDrop.Unsupported);
         if (!Enum.IsDefined(typeof(CueTrigger), cue.Trigger) || cue.VolumePercent < 0 || cue.VolumePercent > 150 ||
             !ValidFade(cue.FadeInMs) || !ValidFade(cue.FadeOutMs)) throw new CueException("请检查触发模式、音量和淡入淡出设置。");
-        if (cue.FollowPlayerPosition && cue.Trigger == CueTrigger.Retrigger) throw new CueException("连按重播需要播放器支持跳转。请选切换播停或按住播放。");
         if (cue.StartMilliseconds < 0 || cue.StartMilliseconds >= 86400000 || cue.StopMilliseconds > 86400000 || cue.StopMilliseconds <= cue.StartMilliseconds)
             throw new CueException("结束点须晚于起点，时间须在 24 小时内。");
-        if (allowUnassigned && cue.LocalFile != null && cue.Key == 0 && cue.Modifiers == 0) return;
+        if (allowUnassigned && cue.Key == 0 && cue.Modifiers == 0) return;
         if (cue.Modifiers < 1 || cue.Modifiers > 7 || KeyText(cue.Key) == "")
             throw new CueException("请选择至少一个修饰键和一个主键。");
         if (checkReserved && IsReservedHotkey(cue.Modifiers, cue.Key)) throw new CueException("Alt+F4 由 Windows 用于关闭窗口，请换用其他组合键。");
+    }
+
+    private static bool IsAbsoluteAudioPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            string root = Path.GetPathRoot(path);
+            // Reject drive-relative and current-drive paths, which Windows considers rooted.
+            if (string.IsNullOrEmpty(root) || root.Length < 3 || path.Length <= root.Length) return false;
+            if (root[1] == ':' && root.Length != 3) return false;
+            return !string.IsNullOrEmpty(Path.GetFullPath(path));
+        }
+        catch (ArgumentException) { return false; }
+        catch (NotSupportedException) { return false; }
+        catch (PathTooLongException) { return false; }
     }
 
     private static bool ValidFade(int ms) { return ms == 0 || (ms >= 50 && ms <= 300); }
@@ -652,7 +721,7 @@ internal sealed partial class CueWindow : Form
                 StopFromAction();
             return;
         }
-        if (!recording && message.Msg == HotkeyMessage && enabled.Contains(message.WParam.ToInt32()) && bindings.TryGetValue(message.WParam.ToInt32(), out cue))
+        if (!recording && !shutdownPending && !exiting && message.Msg == HotkeyMessage && enabled.Contains(message.WParam.ToInt32()) && bindings.TryGetValue(message.WParam.ToInt32(), out cue))
         {
             int id = message.WParam.ToInt32();
             long chord = message.LParam.ToInt64();
@@ -695,7 +764,7 @@ internal sealed partial class CueWindow : Form
             if (!request.HoldReleased && !ChordDown(request.Cue)) request.HoldReleased = true;
             if (!request.HoldReleased || request.HoldStartedAt == 0) continue;
             // Give the first WASAPI block a chance to render even when the chord was already released.
-            long minimum = request.Cue.LocalFile == null ? 0 : System.Diagnostics.Stopwatch.Frequency * 65 / 1000;
+            long minimum = System.Diagnostics.Stopwatch.Frequency * 65 / 1000;
             if (now - request.HoldStartedAt >= minimum) ReleaseHeld(pair.Key);
         }
         if (held.Count == 0) holdTimer.Stop();
@@ -711,22 +780,13 @@ internal sealed partial class CueWindow : Form
         DrainPlaybackRequests();
     }
 
-    private async Task StopBindingPlayback(int id, Cue cue)
+    private void StopBindingPlayback(int id, Cue cue)
     {
         held.Remove(id);
         if (held.Count == 0) holdTimer.Stop();
-        try
-        {
-            if (cue.LocalFile != null) local.Release(cue);
-            if (activeSession != null && activeCue != null && SameKey(activeCue, cue)) await StopExternal();
-        }
-        finally
-        {
-            foreach (var request in requests)
-                if (ReferenceEquals(request.Cue, cue)) request.Cancelled = true;
-            held.Remove(id);
-            if (held.Count == 0) holdTimer.Stop();
-        }
+        foreach (var request in requests)
+            if (ReferenceEquals(request.Cue, cue)) request.Cancelled = true;
+        local.Release(cue);
     }
 
     private void StopCue(Cue cue)
@@ -748,73 +808,16 @@ internal sealed partial class CueWindow : Form
     private void StopPreview(Cue cue)
     {
         if (cue.Key != uint.MaxValue) return; // Validation failed before the cue entered the queue.
+        if (applyingPlayback != null && ReferenceEquals(cue, applyingPlayback.Cue)) applyingPlayback.Cancelled = true;
         foreach (var request in requests)
             if (ReferenceEquals(cue, request.Cue) && !request.Release) request.Cancelled = true;
         StopCue(cue);
     }
 
-    private async Task<SystemMedia> SystemPlayer()
+    private async Task<SystemMedia> SystemPlayer(CancellationToken token = default(CancellationToken))
     {
-        if (external == null) external = new SystemMedia(await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask());
+        if (external == null) external = new SystemMedia(await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(token));
         return external;
-    }
-
-    private async Task<PlayerScanResult> ScanExternalPlayers()
-    {
-        SetStatus("正在读取播放器歌曲…", false);
-        var scan = await ReadPlayerScan();
-        if (scan.Tracks.Count > 0)
-            SetStatus("已检测到 " + scan.Tracks.Count + " 个 Windows 媒体会话。", false);
-        else
-            SetStatus(scan.Error ? "Windows 媒体会话读取失败。" : "未检测到可列出的 Windows 媒体会话。", scan.Error);
-        return scan;
-    }
-
-    private async Task<PlayerScanResult> ReadPlayerScan()
-    {
-        try
-        {
-            if (external != null)
-            {
-                var cached = await external.ReadTracks();
-                if (cached.Count > 0) return new PlayerScanResult(cached, "已刷新播放器列表。");
-            }
-        }
-        catch (Exception) { /* Retry with a fresh manager below. */ }
-
-        var tracks = new List<TrackState>();
-        bool scanFailed = false;
-        try
-        {
-            external = new SystemMedia(await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask());
-            tracks = await external.ReadTracks();
-            if (tracks.Count > 0) return new PlayerScanResult(tracks, "已刷新播放器列表。");
-        }
-        catch (Exception) { scanFailed = true; }
-
-        string[] activeApps = new string[0];
-        try { activeApps = await Task.Run(() => DefaultOutputApplicationNames()); }
-        catch (Exception) { /* The default audio endpoint can become unavailable during scanning. */ }
-        return new PlayerScanResult(tracks, EmptyPlayerFeedback(activeApps, scanFailed), scanFailed);
-    }
-
-    private static string[] DefaultOutputApplicationNames()
-    {
-        uint processId;
-        using (var process = System.Diagnostics.Process.GetCurrentProcess()) processId = (uint)process.Id;
-        int failures;
-        return CoreAudioProbe.ReadActive(out failures, defaultOnly: true, excludedProcess: processId)
-            .Select(session => PlayerNames.Friendly(session.ProcessName))
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-    }
-
-    internal static string EmptyPlayerFeedback(string[] apps, bool scanFailed)
-    {
-        string activity = apps.Length == 0 ? "" : "检测到「" + string.Join("、", apps.Take(3)) + (apps.Length > 3 ? "等」" : "」") + "有活动音频。";
-        if (scanFailed) return activity + "无法读取 Windows 媒体控制（SMTC），请稍后刷新。";
-        if (apps.Length > 0)
-            return activity + "当前未提供可读取的 Windows 媒体会话（SMTC），无法绑定。请在播放器设置中启用系统媒体控件（若有），或添加本地音频。";
-        return "未检测到支持 Windows 媒体控制（SMTC）的播放器。请尝试用浏览器或 Spotify 播放后刷新，或添加本地音频。";
     }
 
     private void QueuePlayback(Cue cue, bool toggle = false)
@@ -825,7 +828,7 @@ internal sealed partial class CueWindow : Form
 
     private async void DrainPlaybackRequests()
     {
-        if (busy || checkingEnd || requests.Count == 0 || exiting) return;
+        if (busy || pollingAudio || requests.Count == 0 || exiting || IsDisposed) return;
         busy = true;
         timer.Stop();
         try
@@ -841,7 +844,7 @@ internal sealed partial class CueWindow : Form
                         continue;
                     }
                     if (request.Operation != null) await request.Operation();
-                    else if (request.Release) await ReleaseCue(request.Cue);
+                    else if (request.Release) ReleaseCue(request.Cue);
                     else
                     {
                         applyingPlayback = request;
@@ -857,105 +860,145 @@ internal sealed partial class CueWindow : Form
                 catch (Exception e)
                 {
                     if (request.Completion != null) request.Completion.TrySetException(e);
-                    else SetStatus(e is CueException ? e.Message : "播放失败，请检查音频文件或播放器状态。", true);
+                    else SetStatus(e is CueException ? e.Message : "播放失败，请检查音频文件或输出设备。", true);
                 }
             }
         }
         finally
         {
             busy = false;
-            if (!IsDisposed && (endWatch != null || local.NeedsPolling)) timer.Start();
+            if (!IsDisposed && !exiting && !shutdownPending)
+            {
+                if (local.NeedsPolling) timer.Start();
+                ScheduleResumeIfIdle();
+            }
         }
     }
 
     private async Task ApplyPlaybackRequest(PlaybackRequest request)
     {
         var cue = request.Cue;
-        if (cue.LocalFile != null)
+        if (request.Toggle && local.IsPlayingCue(cue))
         {
-            if (request.Toggle && local.IsPlayingCue(cue))
-            {
-                await ReleaseCue(cue);
-                return;
-            }
-            if (!cue.Overlay) await StopExternal();
-            if (request.Cancelled) return;
-            await local.Restart(cue);
-            if (local.FilePath == null) return;
+            ReleaseCue(cue);
+            return;
         }
-        else
+        if (!File.Exists(cue.LocalFile)) throw new CueException("找不到本地音频，请重新选择文件。");
+
+        int generation = externalGeneration;
+        List<PausedExternalSession> paused = null;
+        bool started = false;
+        try
         {
-            var media = await SystemPlayer();
-            var target = await media.FindTrack(cue.Track);
-            if (request.Cancelled) return;
-            if (target == null)
-            {
-                // A direct toggle can stop its player after a track change, but starting still requires the bound song.
-                if (request.Toggle && cue.FollowPlayerPosition && await media.PauseCurrentIfPlaying(cue.Track.App))
-                {
-                    if (activeSession != null && TrackIdentity.SameField(cue.Track.App, activeSession.SourceAppUserModelId)) ClearExternal();
-                    SetStatus("已暂停播放器当前歌曲", false);
-                    return;
-                }
-                throw new CueException("找不到已绑定的歌曲。请在播放器中打开「" + cue.Track.SongLabel + "」。");
-            }
-            bool sameTrack = activeSession != null && activeCue.Track.Matches(cue.Track) &&
-                (!(activeCue.Track.SessionOnly || cue.Track.SessionOnly) || SameKey(activeCue, cue) || Equals(activeSession, target.Session));
-            bool differentBinding = sameTrack && !SameKey(activeCue, cue);
-            if (request.Toggle && !differentBinding && await SystemMedia.PauseIfPlaying(cue.Track, target.Session))
-            {
-                if (sameTrack) ClearExternal();
-                SetStatus("已停止  " + SongName(cue), false);
-                return;
-            }
-            if (!sameTrack) await StopExternal();
-            if (request.Cancelled) return;
-            var playback = await media.Restart(cue, target);
-            activeSession = playback.Session;
-            local.ReleaseAll();
-            endWatch = playback.Watch;
-            activeCue = cue;
+            if (!cue.Overlay) paused = await PauseExternalSessions(request, generation);
+            if (request.Cancelled || IsDisposed) return;
+            started = await local.Restart(cue, () => request.Cancelled);
+            if (started) SetStatus("正在播放  " + SongName(cue) + "  ·  " + StudioTheme.DisplayTime(cue.StartMilliseconds), false);
         }
-        SetStatus("正在播放  " + SongName(cue) + "  ·  " + (cue.FollowPlayerPosition ? "跟随播放器进度" : Cue.FormatTime(cue.StartMilliseconds)), false);
+        finally
+        {
+            if (!started && paused != null && generation == externalGeneration && !exiting && !shutdownPending)
+                MergeSuspended(rollbackExternal, paused);
+        }
     }
 
-    private async Task ReleaseCue(Cue cue)
+    private void ReleaseCue(Cue cue)
     {
-        if (cue.LocalFile != null)
-        {
-            if (!local.IsPlayingCue(cue)) return;
-            local.Release(cue);
-        }
-        else
-        {
-            if (activeCue == null || !SameKey(activeCue, cue)) return;
-            await StopExternal();
-        }
+        if (!local.IsPlayingCue(cue)) return;
+        local.Release(cue);
         SetStatus("已停止  " + SongName(cue), false);
     }
 
-    private void ClearExternal()
+    private async Task<List<PausedExternalSession>> PauseExternalSessions(PlaybackRequest request, int generation)
     {
-        activeCue = null;
-        activeSession = null;
-        endWatch = null;
+        if (!preferences.PauseExternalOnPlay || request.Cancelled || exiting || shutdownPending) return null;
+        using (var budget = new CancellationTokenSource(550))
+        {
+            try
+            {
+                var media = await SystemPlayer(budget.Token);
+                var paused = await media.PauseOtherPlayingSessions(
+                    () => !request.Cancelled && !exiting && !shutdownPending && generation == externalGeneration, budget.Token);
+                if (generation != externalGeneration || exiting || shutdownPending) return null;
+                if (preferences.ResumeExternalAfterPlay) MergeSuspended(suspendedExternal, paused);
+                return paused;
+            }
+            catch (Exception) { return null; }
+        }
     }
 
-    private async Task<bool> StopExternal()
+    private static void MergeSuspended(List<PausedExternalSession> destination, IEnumerable<PausedExternalSession> paused)
     {
-        if (activeSession == null) return false;
-        bool paused = false;
-        try { paused = await SystemMedia.PauseIfPlaying(activeCue.Track, activeSession); }
-        catch (COMException) { /* The external session may have closed since the last trigger. */ }
-        ClearExternal();
-        return paused;
+        foreach (var item in paused)
+        {
+            int previous = destination.FindIndex(existing => existing.Matches(item));
+            if (previous < 0) destination.Add(item);
+            else destination[previous] = item;
+        }
+    }
+
+    private void DiscardSuspendedExternal()
+    {
+        externalGeneration++;
+        suspendedExternal.Clear();
+        rollbackExternal.Clear();
+    }
+
+    private bool IsPlaybackFullyStopped()
+    {
+        return !exiting && !shutdownPending && !IsDisposed && !local.HasAudibleVoices &&
+            held.Count == 0 && applyingPlayback == null &&
+            !requests.Any(request => !request.Cancelled && !request.Release && request.Cue != null);
+    }
+
+    private bool MayResumeExternal
+    { get { return preferences.PauseExternalOnPlay && preferences.ResumeExternalAfterPlay; } }
+
+    private void ScheduleResumeIfIdle()
+    {
+        if (resumeQueued || !IsPlaybackFullyStopped() || (rollbackExternal.Count == 0 && (!MayResumeExternal || suspendedExternal.Count == 0))) return;
+        resumeQueued = true;
+        requests.Enqueue(new PlaybackRequest { Operation = ResumeExternalIfIdle });
+        DrainPlaybackRequests();
+    }
+
+    private async Task ResumeExternalIfIdle()
+    {
+        int generation = externalGeneration;
+        int resumed = 0;
+        try
+        {
+            if (!IsPlaybackFullyStopped() || external == null) return;
+            var batch = new List<PausedExternalSession>();
+            if (MayResumeExternal) MergeSuspended(batch, suspendedExternal);
+            MergeSuspended(batch, rollbackExternal);
+            foreach (var item in batch)
+            {
+                bool mayRollback = rollbackExternal.Any(old => old.Matches(item));
+                Func<bool> stillIdle = () => generation == externalGeneration && IsPlaybackFullyStopped() && (mayRollback || MayResumeExternal);
+                var result = await external.ResumePausedSession(item, stillIdle);
+                if (result == null || generation != externalGeneration) break;
+                suspendedExternal.RemoveAll(old => old.Matches(item));
+                rollbackExternal.RemoveAll(old => old.Matches(item));
+                if (result.Value) resumed++;
+            }
+        }
+        finally { resumeQueued = false; }
+        if (resumed > 0 && generation == externalGeneration && IsPlaybackFullyStopped())
+            SetStatus("已恢复外部播放器。", false);
     }
 
     private Task StopRequested()
     {
+        BeginStopRequested();
+        return SerializePlayback(StopAll);
+    }
+
+    private void BeginStopRequested()
+    {
+        DiscardSuspendedExternal();
         local.FadeStop(40);
         CancelPendingStarts();
-        return SerializePlayback(StopAll);
     }
 
     private void CancelPendingStarts()
@@ -975,46 +1018,30 @@ internal sealed partial class CueWindow : Form
         return completion.Task;
     }
 
-    private async Task StopAll()
+    private Task StopAll()
     {
-        await StopExternal();
-        activeCue = null;
         timer.Stop();
         SetStatus("已停止。", false);
+        return Task.CompletedTask;
     }
 
-    private async Task Poll()
+    private void Poll()
     {
-        if (busy || checkingEnd) return;
-        checkingEnd = true;
-        try
-        {
-            local.Poll();
-            if (endWatch != null && await endWatch.CheckAndPause())
-            {
-                ClearExternal();
-                SetStatus("已到片段结束点。", false);
-            }
-        }
-        catch (CueException e) { ReportExternalFailure(e); }
-        catch (Exception) { ReportExternalFailure(new CueException("无法继续读取播放器进度。")); }
+        if (busy || pollingAudio) return;
+        pollingAudio = true;
+        try { local.Poll(); }
+        catch (CueException error) { SetStatus(error.Message, true); }
+        catch (Exception) { SetStatus("无法读取本地音频状态。", true); }
         finally
         {
-            checkingEnd = false;
+            pollingAudio = false;
             if (!IsDisposed)
             {
-                if (endWatch == null && !local.NeedsPolling) timer.Stop();
+                if (!local.NeedsPolling) timer.Stop();
+                ScheduleResumeIfIdle();
                 DrainPlaybackRequests();
             }
         }
-    }
-
-    private void ReportExternalFailure(CueException error)
-    {
-        var cue = activeCue;
-        ClearExternal();
-        if (cue != null && PreviewFailed != null) PreviewFailed(cue, error);
-        SetStatus(error.Message, true);
     }
 
     private void SetStatus(string text, bool error)
@@ -1023,9 +1050,6 @@ internal sealed partial class CueWindow : Form
         statusColor = error ? StudioTheme.CoralHover : StudioTheme.Text;
         status.ForeColor = StudioTheme.Blend(StudioTheme.Muted, statusColor, .26);
         lastFeedback = System.Diagnostics.Stopwatch.GetTimestamp();
-        const string separator = "  ·  ";
-        int timeOffset = text.StartsWith("正在播放  ", StringComparison.Ordinal) ? text.LastIndexOf(separator, StringComparison.Ordinal) : -1;
-        long? displayTime = timeOffset < 0 ? null : Cue.ParseTime(text.Substring(timeOffset + separator.Length));
-        status.Text = displayTime.HasValue ? text.Substring(0, timeOffset + separator.Length) + StudioTheme.DisplayTime(displayTime.Value) : text;
+        status.Text = text;
     }
 }

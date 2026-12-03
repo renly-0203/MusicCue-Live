@@ -45,10 +45,13 @@ internal class ModernButton : Button
         if (Toggle)
         {
             var track = new Rectangle((Width - StudioTheme.S(35)) / 2, (Height - StudioTheme.S(19)) / 2, StudioTheme.S(35), StudioTheme.S(19));
-            StudioTheme.Shape(g, track, 9, ToggleOn ? StudioTheme.Playing : StudioTheme.Surface, ToggleOn ? StudioTheme.Green : Accent ?? StudioTheme.GhostBorder);
+            Color trackFill = Enabled && ToggleOn ? StudioTheme.Playing : StudioTheme.Surface;
+            Color trackEdge = !Enabled ? StudioTheme.Border : ToggleOn ? StudioTheme.Green : Accent ?? StudioTheme.GhostBorder;
+            Color knob = !Enabled ? StudioTheme.Disabled : ToggleOn ? StudioTheme.Green : StudioTheme.Muted;
+            StudioTheme.Shape(g, track, 9, trackFill, trackEdge);
             var state = g.Save();
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.FillEllipse(StudioTheme.Brush(ToggleOn ? StudioTheme.Green : StudioTheme.Muted), track.X + StudioTheme.S(ToggleOn ? 19 : 4), track.Y + (track.Height - StudioTheme.S(11)) / 2, StudioTheme.S(11), StudioTheme.S(11));
+            g.FillEllipse(StudioTheme.Brush(knob), track.X + StudioTheme.S(ToggleOn ? 19 : 4), track.Y + (track.Height - StudioTheme.S(11)) / 2, StudioTheme.S(11), StudioTheme.S(11));
             g.Restore(state);
             return;
         }

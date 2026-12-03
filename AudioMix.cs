@@ -322,11 +322,14 @@ internal sealed class WaveformData
     internal readonly float[] Peaks;
     private WaveformData(double duration, float[] peaks) { Duration = duration; Peaks = peaks; }
 
-    internal static WaveformData Read(string file, int bins, CancellationToken token)
+    internal static WaveformData Read(string file, int bins, CancellationToken token, bool requirePlayableAudio = false)
     {
+        token.ThrowIfCancellationRequested();
         using (var stream = AudioSource.Open(file))
         {
             var reader = stream.ToSampleProvider();
+            if (requirePlayableAudio && (reader.WaveFormat.Channels < 1 || reader.WaveFormat.Channels > 2))
+                throw new CueException("本地混音支持单声道或双声道音频。");
             double duration = AudioSource.DurationMilliseconds(stream, file);
             long samples = Math.Max(1, (long)(duration * reader.WaveFormat.SampleRate * reader.WaveFormat.Channels / 1000.0));
             var peaks = new float[bins];
@@ -343,6 +346,7 @@ internal sealed class WaveformData
                 }
                 total += read;
             }
+            if (requirePlayableAudio && total == 0) throw new InvalidDataException("音频文件没有可解码的样本。");
             return new WaveformData(duration, peaks);
         }
     }

@@ -7,15 +7,25 @@ using System.Xml.Serialization;
 
 public sealed class AppPreferences
 {
-    private const string FileName = "MusicCue.preferences.xml";
+    internal const string FileName = "MusicCue.preferences.xml";
     private static readonly XmlSerializer Serializer = new XmlSerializer(typeof(AppPreferences));
     public uint PanicModifiers { get; set; }
+    public bool PauseExternalOnPlay { get; set; }
+    public bool ResumeExternalAfterPlay { get; set; }
     public uint PanicKey { get; set; }
     public bool TopMost { get; set; }
     public int WindowX { get; set; }
     public int WindowY { get; set; }
     public int WindowWidth { get; set; }
     public int WindowHeight { get; set; }
+
+    public AppPreferences()
+    {
+        PauseExternalOnPlay = true;
+        ResumeExternalAfterPlay = true;
+    }
+
+    internal AppPreferences Copy() { return (AppPreferences)MemberwiseClone(); }
 
     internal static AppPreferences Load(string directory)
     {

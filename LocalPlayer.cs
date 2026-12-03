@@ -70,6 +70,7 @@ internal sealed class LocalPlayer : IDisposable
     internal string FilePath { get { var voice = Last; return voice == null ? null : voice.Cue.LocalFile; } }
     internal double Position { get { var voice = Last; return voice == null ? 0 : voice.Position; } }
     internal bool IsPlaying { get { return Last != null; } }
+    internal bool HasAudibleVoices { get { return outputs.Any(output => output.Mix.HasVoices); } }
     internal bool NeedsPolling { get { return outputs.Count > 0; } }
     internal int ActiveOutputs { get { return outputs.Count; } }
     internal bool IsPlayingCue(Cue cue) { return outputs.Any(o => o.Mix.IsPlaying(cue)); }
@@ -209,7 +210,7 @@ internal sealed class LocalPlayer : IDisposable
         finally { foreach (var device in devices) if (device != null) device.Dispose(); }
     }
 
-    internal async Task Restart(Cue cue)
+    internal async Task<bool> Restart(Cue cue, Func<bool> cancelled = null)
     {
         if (disposed) throw new ObjectDisposedException("LocalPlayer");
         EnsureOutputs();
@@ -221,13 +222,13 @@ internal sealed class LocalPlayer : IDisposable
             if (preparing != null) preparing.Cancel();
             preparing = preparation;
             try { prepared = await Task.Run(() => SharedAudioStream.Open(cue, outputCount, preparation.Token)); }
-            catch (OperationCanceledException) { return; }
+            catch (OperationCanceledException) { return false; }
             finally { if (preparing == preparation) preparing = null; }
         }
         var pending = new List<AudioVoice>(outputCount);
         try
         {
-            if (generation != playbackGeneration) return;
+            if (generation != playbackGeneration || (cancelled != null && cancelled())) return false;
             for (int i = 0; i < outputCount; i++) pending.Add(new AudioVoice(cue, prepared));
             if (!cue.Overlay) ReleaseAll();
             else foreach (var output in outputs) output.Mix.Release(cue, 8);
@@ -245,6 +246,7 @@ internal sealed class LocalPlayer : IDisposable
         prepared.Start();
         hadPlayback = true;
         idle.Reset();
+        return true;
     }
 
 

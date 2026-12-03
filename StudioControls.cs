@@ -184,7 +184,7 @@ internal class StudioFieldButton : Button
 
 internal sealed class StudioSelect : StudioFieldButton
 {
-    public string Placeholder = "暂无可选播放器";
+    public string Placeholder = "暂无可选项";
     internal readonly List<object> Items = new List<object>();
     private ContextMenuStrip menu;
     private int selected = -1;

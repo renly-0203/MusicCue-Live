@@ -25,13 +25,13 @@ internal sealed class StudioRow : Panel
         dimmed = !wanted;
         conflict = wanted && !registered;
         if (cue.Trigger == CueTrigger.Hold) playbackTags.Add("按住");
-        if (cue.LocalFile != null && cue.Overlay) playbackTags.Add("叠加");
-        if (cue.LocalFile != null && cue.Loop) playbackTags.Add("循环");
-        if (cue.LocalFile != null && cue.VolumePercent != 100) playbackTags.Add(cue.VolumePercent + "%");
+        if (cue.Overlay) playbackTags.Add("叠加");
+        if (cue.Loop) playbackTags.Add("循环");
+        if (cue.VolumePercent != 100) playbackTags.Add(cue.VolumePercent + "%");
         title = CueWindow.SongName(cue);
         shortcut = CueWindow.ShortcutKeys(cue);
-        range = cue.FollowPlayerPosition ? "跟随播放器" : cue.StopMilliseconds.HasValue ? StudioTheme.DisplayTime(cue.StartMilliseconds) + " → " + StudioTheme.DisplayTime(cue.StopMilliseconds.Value) : cue.StartMilliseconds == 0 ? "全曲" : StudioTheme.DisplayTime(cue.StartMilliseconds) + " 起播";
-        source = cue.LocalFile != null ? Path.GetExtension(cue.LocalFile).TrimStart('.').ToUpperInvariant() : cue.Track.App.IndexOf("cloudmusic", StringComparison.OrdinalIgnoreCase) >= 0 ? "网易云音乐" : "外部播放器";
+        range = cue.StopMilliseconds.HasValue ? StudioTheme.DisplayTime(cue.StartMilliseconds) + " → " + StudioTheme.DisplayTime(cue.StopMilliseconds.Value) : cue.StartMilliseconds == 0 ? "全曲" : StudioTheme.DisplayTime(cue.StartMilliseconds) + " 起播";
+        source = Path.GetExtension(cue.LocalFile).TrimStart('.').ToUpperInvariant();
         BackColor = StudioTheme.Canvas;
         AccessibleName = title;
         string warning = missingFile ? "，文件缺失" : conflict ? "，热键冲突" : dimmed ? "，快捷键已禁用" : "";
@@ -143,7 +143,7 @@ internal sealed class StudioRow : Panel
             if (!DrawBadge(g, tag, badge.Y, badge.Height, ref nextBadge, tagLimit, false)) break;
         if (fitsPlaying) DrawText(g, playingText, labelFont, new Rectangle(nextBadge, badge.Y, playingWidth, badge.Height), StudioTheme.Green);
         KeyCaps.Draw(g, shortcut, keyX, (Height - StudioTheme.S(26)) / 2, StudioTheme.S(26), StudioTheme.S(198), dimmed);
-        Font timeFont = Cue.FollowPlayerPosition || range == "全曲" ? labelFont : StudioTheme.Time;
+        Font timeFont = range == "全曲" ? labelFont : StudioTheme.Time;
         int timeColumnWidth = StudioTheme.S(160);
         int timeWidth = Math.Min(timeColumnWidth, TextRenderer.MeasureText(g, range, timeFont, Size.Empty, TextFormatFlags.NoPadding).Width + StudioTheme.S(18));
         var time = new Rectangle(timeX - StudioTheme.S(12) + (timeColumnWidth - timeWidth) / 2, (Height - StudioTheme.S(27)) / 2, timeWidth, StudioTheme.S(27));

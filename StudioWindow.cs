@@ -6,7 +6,6 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Playback = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
 internal sealed partial class CueWindow
 {
@@ -22,8 +21,9 @@ internal sealed partial class CueWindow
     private readonly Timer dropLeaveTimer = new Timer { Interval = 40 };
     private readonly StudioInput search = new StudioInput("搜索声音", "搜索音频或快捷键", StudioGlyph.Search);
     private ModernButton addLocal;
+    private bool importingUrl;
+    private bool openingSettings;
     private readonly ToolTip tips = new ToolTip { InitialDelay = 360 };
-    private readonly ContextMenuStrip studioSettingsMenu = new StudioContextMenu(true);
     private readonly Timer studioTimer = new Timer { Interval = StudioTheme.AnimationTick };
     private readonly HashSet<string> disabledShortcuts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private readonly string disabledSettings;
@@ -59,15 +59,15 @@ internal sealed partial class CueWindow
         layout.Controls.Add(StudioHeader(), 0, 0);
 
         var toolbar = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        addLocal = ActionButton("添加本地音频", StudioGlyph.Add, () => Edit(0, true), 154);
+        addLocal = ActionButton("添加本地音频", StudioGlyph.Add, () => Edit(0), 154);
         addLocal.Primary = true;
         addLocal.Location = StudioTheme.PointAt(0, 11);
-        var addPlayer = ActionButton("绑定播放器", StudioGlyph.Link, () => Edit(0, false), 128);
-        addPlayer.Location = StudioTheme.PointAt(164, 11);
+        var addUrl = ActionButton("从链接导入", StudioGlyph.Link, ImportAudioUrl, 128);
+        addUrl.Location = StudioTheme.PointAt(164, 11);
         search.Width = StudioTheme.S(224);
         toolbar.Resize += (s, e) => search.Location = new Point(toolbar.ClientSize.Width - search.Width, StudioTheme.S(11));
         search.Input.TextChanged += (s, e) => RefreshList(0);
-        toolbar.Controls.AddRange(new Control[] { addLocal, addPlayer, search });
+        toolbar.Controls.AddRange(new Control[] { addLocal, addUrl, search });
         layout.Controls.Add(toolbar, 0, 1);
 
         listHeading.Paint += PaintListHeading;
@@ -109,9 +109,9 @@ internal sealed partial class CueWindow
         panic.Danger = true;
         panicButton = panic;
         UpdatePanicButton();
-        var settings = new ModernButton("", StudioGlyph.Settings, "设置") { Size = StudioTheme.SizeAt(39, StudioTheme.InputHeight) };
+        var settings = new ModernButton("设置", StudioGlyph.Settings) { Width = StudioTheme.S(86) };
         tips.SetToolTip(settings, "窗口设置");
-        ConfigureStudioMenu(settings);
+        settings.Click += (s, e) => OpenSettingsDialog();
         int badgeX = 0;
         header.Resize += (s, e) => {
             settings.Location = new Point(header.ClientSize.Width - settings.Width, StudioTheme.S(17));
@@ -133,49 +133,32 @@ internal sealed partial class CueWindow
         return header;
     }
 
-    private void ConfigureStudioMenu(Control anchor)
+    private void OpenSettingsDialog()
     {
-        var padding = StudioTheme.Insets(5, 6, 12, 6);
-        var pin = new ToolStripMenuItem("置顶窗口") { ForeColor = StudioTheme.Text, Padding = padding };
-        pin.Click += (s, e) => { TopMost = !TopMost; SaveWindowPreferences(); };
-        var clear = new ToolStripMenuItem("清空搜索") { ForeColor = StudioTheme.Text, Padding = padding };
-        clear.Click += (s, e) => search.Input.Clear();
-        var output = new ToolStripMenuItem("音频输出…") { ForeColor = StudioTheme.Text, Padding = padding };
-        output.Click += (s, e) => BeginInvoke((MethodInvoker)OpenAudioAfterMenu);
-        var globalPanic = new ToolStripMenuItem("全局急停热键…") { ForeColor = StudioTheme.Text, Padding = padding };
-        globalPanic.Click += (s, e) => BeginInvoke((MethodInvoker)OpenPanicSettings);
-        var startup = new ToolStripMenuItem("开机自动启动") { ForeColor = StudioTheme.Text, Padding = padding };
-        startup.Click += (s, e) => {
-            try
+        if (openingSettings || editing || confirmingRemoval || importingUrl || exiting || shutdownPending) return;
+        openingSettings = true;
+        SetDropHint(false);
+        try
+        {
+            bool? startup = null;
+            try { startup = StartupRegistration.Targets(StartupRegistration.Current(), Application.ExecutablePath); }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (IOException) { }
+            List<AudioDeviceChoice> devices;
+            try { devices = LocalPlayer.Devices(); }
+            catch (System.Runtime.InteropServices.COMException)
             {
-                StartupRegistration.Set(Application.ExecutablePath, !startup.Checked, true);
-                startup.Checked = !startup.Checked;
-                SetStatus(startup.Checked ? "已启用开机自动启动。" : "已关闭开机自动启动。", false);
+                devices = new List<AudioDeviceChoice> { new AudioDeviceChoice("", "不使用此路"), new AudioDeviceChoice(AudioRouting.Default, "Windows 默认输出") };
             }
-            catch (Exception) { SetStatus("无法更新开机自动启动。请检查当前用户的注册表权限。", true); }
-        };
-        var updates = new ToolStripMenuItem("检查更新…") { ForeColor = StudioTheme.Text, Padding = padding };
-        updates.Click += (s, e) => BeginInvoke((MethodInvoker)OpenUpdateDialog);
-        studioSettingsMenu.Items.AddRange(new ToolStripItem[] { output, pin, clear, globalPanic, startup, updates });
-        studioSettingsMenu.Opening += (s, e) => {
-            pin.Checked = TopMost;
-            try { startup.Checked = StartupRegistration.Targets(StartupRegistration.Current(), Application.ExecutablePath); startup.Enabled = true; }
-            catch (Exception) { startup.Checked = false; startup.Enabled = false; }
-        };
-        anchor.Click += (s, e) => studioSettingsMenu.Show(anchor, new Point(anchor.Width - StudioTheme.S(155), anchor.Height + StudioTheme.S(3)));
-    }
-
-    private void OpenUpdateDialog()
-    {
-        if (IsDisposed || exiting || !Visible || !Enabled) return;
-        using (var dialog = new UpdateDialog()) dialog.ShowDialog(this);
-    }
-
-    private async void OpenAudioAfterMenu()
-    {
-        if (IsDisposed || exiting || !Visible) return;
-        if (studioSettingsMenu.Visible) studioSettingsMenu.Close();
-        await HandleTrayAction(ConfigureAudio);
+            using (var dialog = new SettingsDialog(routing, preferences, devices, startup,
+                SuspendHotkeysForRecording, PanicConflict, SaveSettings)) dialog.ShowDialog(this);
+        }
+        finally
+        {
+            openingSettings = false;
+            if (!IsDisposed && !exiting && !shutdownPending) SuspendHotkeysForRecording(false);
+        }
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -228,13 +211,13 @@ internal sealed partial class CueWindow
                 var cue = pair.Value;
                 if (filter.Length > 0 && !MatchesCueSearch(cue, filter)) continue;
                 int id = pair.Key;
-                bool missing = cue.LocalFile != null && !File.Exists(cue.LocalFile);
+                bool missing = !File.Exists(cue.LocalFile);
                 var row = new StudioRow(cue, !missing && cue.Key != 0 && !IsUserDisabled(cue), enabled.Contains(id), missing);
-                row.Play.Click += (s, e) => { if (IsPlayingCue(cue)) StopCue(cue); else QueuePlayback(cue); };
-                row.Edit.Click += async (s, e) => await HandleTrayAction(() => Edit(id, null));
+                row.Play.Click += (s, e) => { if (local.IsPlayingCue(cue)) StopCue(cue); else QueuePlayback(cue); };
+                row.Edit.Click += async (s, e) => await HandleTrayAction(() => Edit(id));
                 row.MouseDoubleClick += async (s, e) => {
                     if (e.Button == MouseButtons.Left && row.GetChildAtPoint(e.Location) == null)
-                        await HandleTrayAction(() => Edit(id, null));
+                        await HandleTrayAction(() => Edit(id));
                 };
                 row.Delete.Click += async (s, e) => await HandleTrayAction(() => ConfirmRemoveBinding(id));
                 row.Switch.Click += async (s, e) => await HandleTrayAction(() => ToggleBinding(id));
@@ -263,7 +246,7 @@ internal sealed partial class CueWindow
 
     private static bool MatchesCueSearch(Cue cue, string filter)
     {
-        string original = cue.LocalFile == null ? cue.Track.SongLabel : Path.GetFileName(cue.LocalFile);
+        string original = Path.GetFileName(cue.LocalFile);
         return SongName(cue).IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0 ||
             original.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0 ||
             Shortcut(cue).IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
@@ -295,50 +278,18 @@ internal sealed partial class CueWindow
         return height;
     }
 
-    private bool IsPlayingCue(Cue cue)
-    {
-        if (cue.LocalFile != null) return local.IsPlayingCue(cue);
-        if (activeCue == null || !SameKey(activeCue, cue)) return false;
-        try
-        {
-            if (activeSession == null) return false;
-            var info = activeSession.GetPlaybackInfo();
-            return info != null && info.PlaybackStatus == Playback.Playing;
-        }
-        catch (System.Runtime.InteropServices.COMException) { return false; }
-    }
-
-    private double CueFraction(Cue cue)
-    {
-        try
-        {
-            double start = cue.FollowPlayerPosition ? 0 : cue.StartMilliseconds;
-            double end, position;
-            if (cue.LocalFile != null)
-                return local.Fraction(cue);
-            else
-            {
-                var timeline = activeSession.GetTimelineProperties();
-                end = cue.StopMilliseconds.HasValue ? cue.StopMilliseconds.Value : timeline.EndTime.TotalMilliseconds;
-                position = SystemMedia.EstimatedPosition(timeline, activeSession.GetPlaybackInfo());
-            }
-            return end > start ? Math.Max(0, Math.Min(1, (position - start) / (end - start))) : 0;
-        }
-        catch (System.Runtime.InteropServices.COMException) { return 0; }
-    }
-
     private void PollStudioUi()
     {
         if (IsDisposed || !Visible || WindowState == FormWindowState.Minimized) return;
-        bool playing = local.IsPlaying || (activeCue != null && IsPlayingCue(activeCue));
+        bool playing = local.IsPlaying;
         if (playing || lastPlaying)
         {
             double seconds = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
             double glow = (1 + Math.Sin(seconds * 5)) / 2;
             foreach (var row in rows.Values)
             {
-                bool active = playing && IsPlayingCue(row.Cue);
-                row.SetPlaying(active, active ? CueFraction(row.Cue) : 0, glow);
+                bool active = playing && local.IsPlayingCue(row.Cue);
+                row.SetPlaying(active, active ? local.Fraction(row.Cue) : 0, glow);
             }
         }
         if (lastBindingCount != bindings.Count || lastEnabledCount != enabled.Count || lastPlaying != playing || lastRecording != recording)
@@ -389,16 +340,16 @@ internal sealed partial class CueWindow
         finally { try { File.Delete(pending); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
-    internal Task ToggleBinding(int id) { return SerializePlayback(() => ToggleBindingCore(id)); }
+    internal Task ToggleBinding(int id) { return SerializePlayback(() => { ToggleBindingCore(id); return Task.CompletedTask; }); }
 
-    private async Task ToggleBindingCore(int id)
+    private void ToggleBindingCore(int id)
     {
         Cue cue;
         if (!bindings.TryGetValue(id, out cue)) return;
         string chord = Shortcut(cue);
         if (enabled.Contains(id))
         {
-            await StopBindingPlayback(id, cue);
+            StopBindingPlayback(id, cue);
             disabledShortcuts.Add(chord);
             try { SaveDisabled(); } catch { disabledShortcuts.Remove(chord); throw; }
             UnregisterHotKey(Handle, id);
@@ -407,7 +358,7 @@ internal sealed partial class CueWindow
         }
         else
         {
-            if (cue.LocalFile != null && !File.Exists(cue.LocalFile)) throw new CueException("找不到本地音频，请重新选择文件。");
+            if (!File.Exists(cue.LocalFile)) throw new CueException("找不到本地音频，请重新选择文件。");
             if (cue.Key == 0) throw new CueException("请编辑此条绑定并分配快捷键。");
             if (IsPanicChord(cue.Modifiers, cue.Key)) throw new CueException("此快捷键已用于全局急停。");
             if (enabled.Any(other => SameKey(bindings[other], cue))) throw new CueException("此快捷键已分配给另一条绑定。");
@@ -424,7 +375,7 @@ internal sealed partial class CueWindow
 
     private void SuspendHotkeysForRecording(bool suspend)
     {
-        if (recording == suspend) return;
+        if (recording == suspend || IsDisposed || exiting || shutdownPending) return;
         recording = suspend;
         if (suspend)
         {
@@ -437,25 +388,6 @@ internal sealed partial class CueWindow
             if (!Register(id, bindings[id])) enabled.Remove(id);
         RestorePanicRegistration();
         RefreshList(0);
-    }
-
-    private async Task ConfigureAudio()
-    {
-        if (editing || configuringAudio || confirmingRemoval || exiting) return;
-        configuringAudio = true;
-        try
-        {
-            using (var dialog = new AudioRouteDialog(routing, LocalPlayer.Devices()))
-            {
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                await StopRequested();
-                dialog.Routing.Save(settingsDirectory);
-                routing = dialog.Routing;
-                local.SetRouting(routing);
-                SetStatus("已更新本地音频输出", false);
-            }
-        }
-        finally { configuringAudio = false; }
     }
 
     private string CheckShortcut(int id, uint mods, uint key)

@@ -9,6 +9,7 @@ internal sealed class CueStore
     private readonly string path;
     private readonly string legacy;
     private readonly string legacyXml;
+    // Older XML can include external-player fields. XmlSerializer skips unknown elements.
     private readonly XmlSerializer serializer = new XmlSerializer(typeof(List<Cue>));
 
     internal CueStore(string directory)
