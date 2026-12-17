@@ -37,7 +37,7 @@ internal sealed class UpdateDialog : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, StudioTheme.S(48)));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, StudioTheme.S(CueEditor.FooterHeight)));
-        layout.Controls.Add(CueEditor.CreateHeader("检查更新", "MusicCue Live · GitHub 正式发布"), 0, 0);
+        layout.Controls.Add(CueEditor.CreateHeader("检查更新", "MusicCue Live · 自动更新（支持国内加速）"), 0, 0);
         versions = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Text = "当前版本  " + AppVersion.Display, Font = StudioTheme.Strong };
         layout.Controls.Add(versions, 0, 1);
         notesPanel = new DarkScrollPanel { Dock = DockStyle.Fill, BackColor = StudioTheme.Surface };
@@ -101,7 +101,9 @@ internal sealed class UpdateDialog : Form
             string directory = AppDomain.CurrentDomain.BaseDirectory;
             path = AppUpdater.CreateDownloadPath();
             Report("正在下载更新…");
-            var progress = new Progress<int>(percent => Report(percent == 100 ? "正在校验安装包…" : "正在下载更新  " + percent + "%"));
+            var progress = new Progress<int>(percent => Report(percent == 100
+                ? "正在校验安装包…"
+                : (updater.UsingMirror ? "正在通过加速节点下载更新  " : "正在下载更新  ") + percent + "%"));
             using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
                 await updater.DownloadAsync(update, output, progress, operation.Token);
             var token = operation.Token;

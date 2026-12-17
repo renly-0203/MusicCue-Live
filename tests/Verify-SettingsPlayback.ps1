@@ -6,6 +6,9 @@ $null = New-Item -ItemType Directory -Path $testRoot
 $previousDpi = [Environment]::GetEnvironmentVariable('MUSICCUE_TEST_DPI')
 try {
     $urlSources = Get-Content -LiteralPath (Join-Path $repo 'VisualSources.txt')
+    & (Join-Path $repo 'Build.ps1') -Name UpdaterMirrorTests -Sources ($urlSources + 'tests\UpdaterMirrorTests.cs') -Main UpdaterMirrorTests -OutputDirectory $testRoot
+    & (Join-Path $testRoot 'UpdaterMirrorTests.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'Updater mirror fallback tests failed.' }
     & (Join-Path $repo 'Build.ps1') -Name GroupAndOrderTests -Sources ($urlSources + 'tests\GroupAndOrderTests.cs') -Main GroupAndOrderTests -OutputDirectory $testRoot
     $groupTestRoot = Join-Path $testRoot 'group-test'
     & (Join-Path $testRoot 'GroupAndOrderTests.exe') $groupTestRoot
