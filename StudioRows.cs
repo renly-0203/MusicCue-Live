@@ -9,19 +9,20 @@ internal sealed class StudioRow : Panel
 {
     internal readonly Cue Cue;
     internal readonly ModernButton Play, Edit, Delete, Switch;
-    private bool playing, hover;
+    private bool playing, hover, dragging;
     private double progress, pulse;
-    private int keyX, timeX, infoWidth;
-    private readonly string title, source, range;
+    private int keyX, keyColumnWidth, timeX, timeColumnWidth, infoWidth;
+    private readonly string title, source, range, groupBadge;
     private readonly string[] shortcut;
     private readonly bool dimmed, conflict, missingFile;
     private readonly List<string> playbackTags = new List<string>(4);
     private static readonly Color ProgressFill = Color.FromArgb(22, StudioTheme.Green);
 
-    internal StudioRow(Cue cue, bool wanted, bool registered, bool missingFile = false)
+    internal StudioRow(Cue cue, bool wanted, bool registered, bool missingFile = false, string groupBadge = null)
     {
         Cue = cue;
         this.missingFile = missingFile;
+        this.groupBadge = string.IsNullOrWhiteSpace(groupBadge) ? null : groupBadge.Trim();
         dimmed = !wanted;
         conflict = wanted && !registered;
         if (cue.Trigger == CueTrigger.Hold) playbackTags.Add("按住");
@@ -56,6 +57,13 @@ internal sealed class StudioRow : Panel
 
     private void Hover(bool value) { if (hover == value) return; hover = value; Redraw(); }
 
+    internal void SetDragging(bool active)
+    {
+        if (dragging == active) return;
+        dragging = active;
+        Redraw();
+    }
+
     internal void SetPlaying(bool active, double fraction, double glow)
     {
         if (!active && !playing) return;
@@ -75,16 +83,19 @@ internal sealed class StudioRow : Panel
     private void Arrange()
     {
         int mid = Height / 2;
-        Play.Location = new Point(StudioTheme.S(13), mid - Play.Height / 2);
+        Play.Location = new Point(StudioTheme.S(16), mid - Play.Height / 2);
         Switch.Location = new Point(Math.Max(StudioTheme.S(60), Width - StudioTheme.S(55)), mid - Switch.Height / 2);
         Delete.Location = new Point(Switch.Left - StudioTheme.S(35), mid - Delete.Height / 2);
         Edit.Location = new Point(Delete.Left - StudioTheme.S(36), mid - Edit.Height / 2);
-        timeX = Edit.Left - StudioTheme.S(160);
-        keyX = timeX - StudioTheme.S(212);
-        infoWidth = keyX - StudioTheme.S(73);
+        bool compact = Width < StudioTheme.S(680);
+        timeColumnWidth = compact ? StudioTheme.S(118) : StudioTheme.S(160);
+        keyColumnWidth = compact ? StudioTheme.S(152) : StudioTheme.S(200);
+        timeX = Edit.Left - timeColumnWidth;
+        keyX = timeX - keyColumnWidth - StudioTheme.S(8);
+        infoWidth = keyX - StudioTheme.S(76);
     }
 
-    private Color SurfaceColor { get { return playing ? StudioTheme.Playing : hover ? StudioTheme.Hover : StudioTheme.Card; } }
+    private Color SurfaceColor { get { return dragging ? StudioTheme.Surface : playing ? StudioTheme.Playing : hover ? StudioTheme.Hover : StudioTheme.Card; } }
 
     internal void PaintButtonBackdrop(Graphics g, Rectangle bounds)
     {
@@ -96,7 +107,7 @@ internal sealed class StudioRow : Panel
     private void PaintSurface(Graphics g)
     {
         var area = new Rectangle(0, 0, Width - 1, Height - 1);
-        if (area.Width < StudioTheme.S(320)) return;
+        if (area.Width < StudioTheme.S(260)) return;
         StudioTheme.Shape(g, area, StudioTheme.RowRadius, SurfaceColor, Color.Transparent);
         if (playing)
         {
@@ -114,7 +125,19 @@ internal sealed class StudioRow : Panel
             g.DrawLine(indicatorPen, StudioTheme.S(3), StudioTheme.S(12), StudioTheme.S(3), Height - StudioTheme.S(13));
             g.Restore(indicatorState);
         }
-        StudioTheme.Shape(g, area, StudioTheme.RowRadius, Color.Transparent, StudioTheme.Border);
+        if (hover || dragging)
+        {
+            var gripBrush = StudioTheme.Brush(dragging ? StudioTheme.Coral : StudioTheme.DimText);
+            int gx = StudioTheme.S(6);
+            int gy = (Height - StudioTheme.S(14)) / 2;
+            int dot = Math.Max(2, StudioTheme.S(2));
+            for (int r = 0; r < 3; r++)
+            {
+                g.FillRectangle(gripBrush, gx, gy + r * StudioTheme.S(5), dot, dot);
+                g.FillRectangle(gripBrush, gx + StudioTheme.S(4), gy + r * StudioTheme.S(5), dot, dot);
+            }
+        }
+        StudioTheme.Shape(g, area, StudioTheme.RowRadius, Color.Transparent, dragging ? StudioTheme.Coral : StudioTheme.Border);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -122,14 +145,16 @@ internal sealed class StudioRow : Panel
         base.OnPaint(e);
         var g = e.Graphics;
         PaintSurface(g);
-        DrawText(g, title, StudioTheme.Strong, new Rectangle(StudioTheme.S(62), StudioTheme.S(7), Math.Max(StudioTheme.S(20), infoWidth), StudioTheme.S(25)), dimmed ? StudioTheme.Muted : StudioTheme.Text);
+        DrawText(g, title, StudioTheme.Strong, new Rectangle(StudioTheme.S(64), StudioTheme.S(7), Math.Max(StudioTheme.S(20), infoWidth), StudioTheme.S(25)), dimmed ? StudioTheme.Muted : StudioTheme.Text);
         var labelFont = StudioTheme.Small;
         int sourceWidth = TextRenderer.MeasureText(g, source, labelFont, Size.Empty, TextFormatFlags.NoPadding).Width + StudioTheme.S(14);
-        var badge = new Rectangle(StudioTheme.S(62), StudioTheme.S(33), sourceWidth, StudioTheme.S(20));
+        var badge = new Rectangle(StudioTheme.S(64), StudioTheme.S(33), sourceWidth, StudioTheme.S(20));
         StudioTheme.Shape(g, badge, 5, dimmed ? StudioTheme.MutedBadge : StudioTheme.Surface, StudioTheme.Border);
         DrawText(g, source, labelFont, Rectangle.Inflate(badge, -StudioTheme.S(6), 0), dimmed ? StudioTheme.DimText : StudioTheme.Muted);
         int nextBadge = badge.Right + StudioTheme.S(6);
         int badgeLimit = keyX - StudioTheme.S(8);
+        if (groupBadge != null)
+            DrawBadge(g, groupBadge, badge.Y, badge.Height, ref nextBadge, badgeLimit, false);
         if (missingFile || conflict)
         {
             string label = missingFile ? "文件缺失" : "热键冲突";
@@ -142,13 +167,12 @@ internal sealed class StudioRow : Panel
         foreach (string tag in playbackTags)
             if (!DrawBadge(g, tag, badge.Y, badge.Height, ref nextBadge, tagLimit, false)) break;
         if (fitsPlaying) DrawText(g, playingText, labelFont, new Rectangle(nextBadge, badge.Y, playingWidth, badge.Height), StudioTheme.Green);
-        KeyCaps.Draw(g, shortcut, keyX, (Height - StudioTheme.S(26)) / 2, StudioTheme.S(26), StudioTheme.S(198), dimmed);
+        KeyCaps.Draw(g, shortcut, keyX, (Height - StudioTheme.S(26)) / 2, StudioTheme.S(26), keyColumnWidth, dimmed);
         Font timeFont = range == "全曲" ? labelFont : StudioTheme.Time;
-        int timeColumnWidth = StudioTheme.S(160);
-        int timeWidth = Math.Min(timeColumnWidth, TextRenderer.MeasureText(g, range, timeFont, Size.Empty, TextFormatFlags.NoPadding).Width + StudioTheme.S(18));
-        var time = new Rectangle(timeX - StudioTheme.S(12) + (timeColumnWidth - timeWidth) / 2, (Height - StudioTheme.S(27)) / 2, timeWidth, StudioTheme.S(27));
+        int timeWidth = Math.Min(timeColumnWidth - StudioTheme.S(8), TextRenderer.MeasureText(g, range, timeFont, Size.Empty, TextFormatFlags.NoPadding).Width + StudioTheme.S(16));
+        var time = new Rectangle(timeX + (timeColumnWidth - timeWidth) / 2 - StudioTheme.S(4), (Height - StudioTheme.S(27)) / 2, timeWidth, StudioTheme.S(27));
         StudioTheme.Shape(g, time, 7, dimmed ? StudioTheme.MutedBadge : StudioTheme.Surface, StudioTheme.Border);
-        DrawText(g, range, timeFont, Rectangle.Inflate(time, -StudioTheme.S(8), 0), dimmed ? StudioTheme.DimText : StudioTheme.Secondary);
+        DrawText(g, range, timeFont, Rectangle.Inflate(time, -StudioTheme.S(7), 0), dimmed ? StudioTheme.DimText : StudioTheme.Secondary);
     }
 
     private static bool DrawBadge(Graphics g, string text, int y, int height, ref int x, int limit, bool warning)

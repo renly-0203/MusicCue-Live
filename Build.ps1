@@ -13,7 +13,7 @@ $out = Join-Path $OutputDirectory ($Name + '.exe')
 $filePaths = $Sources | ForEach-Object { if ($_ -eq 'AppVersion.cs' -and $VersionSource) { $VersionSource } else { Join-Path $PSScriptRoot $_ } }
 $interop = (Get-ChildItem -Path "$env:WINDIR\Microsoft.NET\assembly\GAC_MSIL\System.Runtime.InteropServices.WindowsRuntime\*\System.Runtime.InteropServices.WindowsRuntime.dll" | Select-Object -First 1).FullName
 $entry = if ($Main) { @("/main:$Main") } else { @() }
-if (($Sources -contains 'LocalPlayer.cs') -or ($Sources -contains 'AudioMix.cs')) {
+if (($Sources -contains 'LocalPlayer.cs') -or ($Sources -contains 'AudioMix.cs') -or ($Sources -contains 'VoiceActivityMonitor.cs')) {
     $netstandard = (Get-ChildItem -Path "$env:WINDIR\Microsoft.NET\assembly\GAC_MSIL\netstandard\*\netstandard.dll" | Select-Object -First 1).FullName
     $entry = @($entry) + @("/r:$netstandard", "/r:$PSScriptRoot\deps\NAudio.Core.dll", "/r:$PSScriptRoot\deps\NAudio.Wasapi.dll")
     foreach ($dll in 'NAudio.Core.dll','NAudio.Wasapi.dll') {

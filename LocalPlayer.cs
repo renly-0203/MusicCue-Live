@@ -60,6 +60,9 @@ internal sealed class AudioDeviceChoice
 internal sealed class LocalPlayer : IDisposable
 {
     private readonly List<Output> outputs = new List<Output>();
+    private readonly object speechGate = new object();
+    private Output[] speechTargets = new Output[0];
+    private int speechMode;
     private AudioRouting routing = new AudioRouting();
     private bool hadPlayback;
     private int playbackGeneration;
@@ -70,6 +73,7 @@ internal sealed class LocalPlayer : IDisposable
     internal string FilePath { get { var voice = Last; return voice == null ? null : voice.Cue.LocalFile; } }
     internal double Position { get { var voice = Last; return voice == null ? 0 : voice.Position; } }
     internal bool IsPlaying { get { return Last != null; } }
+    internal SpeechMixMode SpeechMode { get { return (SpeechMixMode)Volatile.Read(ref speechMode); } }
     internal bool HasAudibleVoices { get { return outputs.Any(output => output.Mix.HasVoices); } }
     internal bool NeedsPolling { get { return outputs.Count > 0; } }
     internal int ActiveOutputs { get { return outputs.Count; } }
@@ -201,9 +205,12 @@ internal sealed class LocalPlayer : IDisposable
             CloseOutputs();
             for (int i = 0; i < devices.Count; i++)
             {
-                outputs.Add(new Output(devices[i], ids[i]));
+                var created = new Output(devices[i], ids[i]);
+                created.Mix.SetSpeechMode(SpeechMode);
+                outputs.Add(created);
                 devices[i] = null; // Output owns this device after successful initialization.
             }
+            PublishSpeechTargets();
         }
         catch (CueException) { CloseOutputs(); throw; }
         catch (Exception) { CloseOutputs(); throw new CueException("无法打开所选音频输出，请检查设备连接与 Windows 声音设置。"); }
@@ -229,7 +236,8 @@ internal sealed class LocalPlayer : IDisposable
         try
         {
             if (generation != playbackGeneration || (cancelled != null && cancelled())) return false;
-            for (int i = 0; i < outputCount; i++) pending.Add(new AudioVoice(cue, prepared));
+            SpeechMixMode currentSpeech = SpeechMode;
+            for (int i = 0; i < outputCount; i++) pending.Add(new AudioVoice(cue, prepared, currentSpeech));
             if (!cue.Overlay) ReleaseAll();
             else foreach (var output in outputs) output.Mix.Release(cue, 8);
             for (int i = 0; i < outputCount; i++)
@@ -295,10 +303,32 @@ internal sealed class LocalPlayer : IDisposable
         if (idle.ElapsedMilliseconds >= IdleMilliseconds) CloseOutputs();
     }
 
+    internal void SetSpeechMode(SpeechMixMode mode)
+    {
+        Output[] targets;
+        lock (speechGate)
+        {
+            Volatile.Write(ref speechMode, (int)mode);
+            targets = speechTargets;
+        }
+        foreach (var output in targets) output.Mix.SetSpeechMode(mode);
+    }
+
+    private void PublishSpeechTargets()
+    {
+        lock (speechGate)
+        {
+            speechTargets = outputs.ToArray();
+            SpeechMixMode current = (SpeechMixMode)Volatile.Read(ref speechMode);
+            foreach (var output in speechTargets) output.Mix.SetSpeechMode(current);
+        }
+    }
+
     internal void FadeStop(int milliseconds = 40)
     {
         playbackGeneration++;
         if (preparing != null) preparing.Cancel();
+        SetSpeechMode(SpeechMixMode.Normal);
         foreach (var output in outputs) output.Mix.FadeStop(milliseconds);
         hadPlayback = false;
     }
@@ -307,6 +337,7 @@ internal sealed class LocalPlayer : IDisposable
     {
         playbackGeneration++;
         if (preparing != null) preparing.Cancel();
+        SetSpeechMode(SpeechMixMode.Normal);
         foreach (var output in outputs) output.Mix.Clear();
         hadPlayback = false;
         if (outputs.Count > 0) idle.Restart();
@@ -314,6 +345,7 @@ internal sealed class LocalPlayer : IDisposable
 
     private void CloseOutputs()
     {
+        lock (speechGate) speechTargets = new Output[0];
         foreach (var output in outputs) output.Dispose();
         outputs.Clear();
         hadPlayback = false;

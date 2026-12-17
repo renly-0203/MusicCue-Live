@@ -40,6 +40,7 @@ public enum CueTrigger { Toggle, Retrigger, Hold }
 public sealed class Cue
 {
     public string Name { get; set; }
+    [DefaultValue("")] public string Group { get; set; }
     [DefaultValue(false)] public bool Loop { get; set; }
     public string LocalFile { get; set; }
     public long StartMilliseconds { get; set; }
@@ -52,7 +53,7 @@ public sealed class Cue
     public int FadeOutMs { get; set; }
     public bool Overlay { get; set; }
 
-    public Cue() { VolumePercent = 100; FadeInMs = FadeOutMs = 80; }
+    public Cue() { Group = ""; VolumePercent = 100; FadeInMs = FadeOutMs = 80; }
 
     internal static long? ParseTime(string text)
     {

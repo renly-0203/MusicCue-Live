@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-internal enum StudioGlyph { None, Add, Link, Play, Stop, Edit, Delete, Settings, Search, Down, Clear, Pin }
+internal enum StudioGlyph { None, Add, Link, Play, Stop, Edit, Delete, Settings, Search, Down, Clear, Pin, Folder }
 
 internal static class StudioIcons
 {
@@ -31,6 +31,7 @@ internal static class StudioIcons
                 case StudioGlyph.Down: g.DrawLines(pen, new[] { new Point(4, 6), new Point(8, 10), new Point(12, 6) }); break;
                 case StudioGlyph.Clear: g.DrawLine(pen, 4, 4, 12, 12); g.DrawLine(pen, 12, 4, 4, 12); break;
                 case StudioGlyph.Pin: g.DrawLines(pen, new[] { new Point(5, 2), new Point(11, 2), new Point(11, 8), new Point(13, 10), new Point(3, 10), new Point(5, 8), new Point(5, 2) }); g.DrawLine(pen, 8, 10, 8, 15); break;
+                case StudioGlyph.Folder: g.DrawPolygon(pen, new[] { new Point(2, 3), new Point(6, 3), new Point(8, 5), new Point(14, 5), new Point(14, 13), new Point(2, 13) }); break;
             }
         }
         g.Restore(saved);

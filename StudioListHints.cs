@@ -15,11 +15,11 @@ internal sealed class StudioEmptyState : Control
             ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
     }
 
-    internal void SetMode(bool guide)
+    internal void SetMode(bool guide, string customTitle = null, string customSubtitle = null)
     {
         showGuide = guide;
-        Text = guide ? "还没有声音绑定" : "没有匹配的声音";
-        subtitle = guide ? "点击「添加本地音频」，或将 MP3 / WAV / M4A / FLAC 等文件拖放到此处" : "按 Esc 或点击搜索框右侧 × 清空筛选";
+        Text = customTitle ?? (guide ? "还没有声音绑定" : "没有匹配的声音");
+        subtitle = customSubtitle ?? (guide ? "点击「添加本地音频」，或将 MP3 / WAV / M4A / FLAC 等文件拖放到此处" : "按 Esc 或点击搜索框右侧 × 清空筛选");
         AccessibleName = Text;
         AccessibleDescription = subtitle;
         Invalidate();

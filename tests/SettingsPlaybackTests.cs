@@ -41,12 +41,14 @@ internal static class DpiLayoutVerification
                     {
                         Preferences(args[0]);
                         Dialog(host);
+                        SpeechAvoidanceTests.VerifyDialogControls(host);
                         LocalUiAndLegacyBindings(args[0]);
                         ImportLayout(host, args[0]);
                         if (args.Length == 2)
                         {
                             await ImportWorkflow(args[0]);
                             await Media();
+                            await SpeechAvoidanceTests.VerifyWindowIntegration(args[0], Field, Assign, Call, Save, Until, null);
                             await PlaybackQueue(args[0]);
                             await WindowsSmtc(args[0]);
                         }
@@ -74,12 +76,20 @@ internal static class DpiLayoutVerification
     {
         File.WriteAllText(Path.Combine(root, AppPreferences.FileName), "<AppPreferences><PanicModifiers>3</PanicModifiers><TopMost>true</TopMost></AppPreferences>");
         var old = AppPreferences.Load(root);
-        Require(old.PauseExternalOnPlay && old.ResumeExternalAfterPlay && old.TopMost && old.PanicModifiers == 3, "old XML defaults and existing fields");
+        Require(old.PauseExternalOnPlay && old.ResumeExternalAfterPlay && !old.SpeechDetectionEnabled &&
+            old.SpeechAction == SpeechAction.Pause && old.SpeechSensitivity == 55 && old.TopMost && old.PanicModifiers == 3,
+            "old XML defaults and existing fields");
         old.PauseExternalOnPlay = false;
         old.ResumeExternalAfterPlay = false;
+        old.SpeechDetectionEnabled = true;
+        old.SpeechAction = SpeechAction.Duck;
+        old.SpeechMicDevice = "mic-test-id";
+        old.SpeechSensitivity = 73;
         old.Save(root);
         var current = AppPreferences.Load(root);
-        Require(!current.PauseExternalOnPlay && !current.ResumeExternalAfterPlay && current.TopMost, "new XML round-trip");
+        Require(!current.PauseExternalOnPlay && !current.ResumeExternalAfterPlay && current.SpeechDetectionEnabled &&
+            current.SpeechAction == SpeechAction.Duck && current.SpeechMicDevice == "mic-test-id" &&
+            current.SpeechSensitivity == 73 && current.TopMost, "new XML round-trip");
     }
 
     private static IEnumerable<Control> Controls(Control control)
@@ -117,8 +127,9 @@ internal static class DpiLayoutVerification
             Require(headline.Right <= headline.Parent.Width && footer.Right <= footer.Parent.Width && footer.Height >= StudioTheme.S(34), "header and fixed footer fit");
             Require(Controls(scroll).OfType<ModernButton>().All(button => button.Left >= 0 && button.Right <= button.Parent.Width), "settings switches and action buttons fit horizontally");
             var selectors = Controls(scroll).OfType<StudioSelect>().ToArray();
-            Require(selectors.Length == 2 && selectors.All(select => select.Width >= StudioTheme.S(140) && select.Height >= StudioTheme.S(34)), "two scaled output selectors fit");
-            Require(((AudioDeviceChoice)selectors[0].SelectedItem).Id == "unplugged", "disconnected route retained");
+            Require(selectors.Length == 4 && selectors.All(select => select.Width >= StudioTheme.S(140) && select.Height >= StudioTheme.S(34)), "four scaled settings selectors fit");
+            var streamSelect = selectors.Single(select => select.AccessibleName == "推流输出");
+            Require(((AudioDeviceChoice)streamSelect.SelectedItem).Id == "unplugged", "disconnected route retained");
             var pause = Button(dialog, "播放时暂停外部播放器");
             var resume = Button(dialog, "播放完毕恢复外部播放器");
             pause.PerformClick();
@@ -166,9 +177,9 @@ internal static class DpiLayoutVerification
             var selectors = Controls(editor).OfType<StudioSelect>().Select(select => select.AccessibleName).ToArray();
             Require(editor.Width <= Screen.FromControl(editor).WorkingArea.Width && editor.Height <= Screen.FromControl(editor).WorkingArea.Height && scroll.Height > 0,
                 "local audio editor fits the working area");
-            Require(selectors.Length == 3 && selectors.Contains("按键触发") && selectors.Contains("混音方式") && selectors.Contains("循环方式") &&
+            Require(selectors.Length == 4 && selectors.Contains("所属分组") && selectors.Contains("按键触发") && selectors.Contains("混音方式") && selectors.Contains("循环方式") &&
                     file.Input.ReadOnly && wave.Width > 0 && recorder.Width > 0 && Controls(editor).OfType<VolumeSlider>().Count() == 1,
-                "local editor has file, waveform, loop, mixing, trigger, volume and recorder fields");
+                "local editor has file, group, waveform, loop, mixing, trigger, volume and recorder fields");
             var cropStart = (StudioInput)Field(editor, "start");
             var cropEnd = (StudioInput)Field(editor, "stop");
             Require(cropStart.PointToScreen(Point.Empty).X + cropStart.Width <= cropEnd.PointToScreen(Point.Empty).X &&
@@ -228,6 +239,11 @@ internal static class DpiLayoutVerification
                     add.Right < import.Left && import.Right < search.Left && search.Right <= search.Parent.Width &&
                     import.Width == StudioTheme.S(128) && import.Location == StudioTheme.PointAt(164, 11),
                 "both toolbar buttons and search fit the minimum width without overlap");
+            var sidebar = Controls(window).OfType<GroupSidebar>().Single();
+            var row = Controls(window).OfType<StudioRow>().Single();
+            Require(sidebar.Width > 0 && sidebar.PointToScreen(new Point(sidebar.Width, 0)).X <= row.PointToScreen(Point.Empty).X &&
+                    row.Play.Right < row.Edit.Left && row.Edit.Right < row.Delete.Left && row.Delete.Right < row.Switch.Left && row.Switch.Right <= row.Width,
+                "group sidebar and cue row fit the minimum window width without overlap");
             window.ExitApplication();
         }
     }

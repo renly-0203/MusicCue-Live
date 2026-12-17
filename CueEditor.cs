@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Threading;
@@ -8,6 +9,8 @@ using System.Windows.Forms;
 internal sealed class CueEditor : Form
 {
     private readonly StudioInput file = new StudioInput("音频文件", "选择本地音频文件");
+    private readonly StudioSelect groupSelect = new StudioSelect("所属分组");
+    private readonly List<string> groupChoices = new List<string>();
     private readonly StudioSelect trigger = new StudioSelect("按键触发");
     private readonly StudioSelect mix = new StudioSelect("混音方式");
     private readonly StudioSelect loop = new StudioSelect("循环方式");
@@ -37,7 +40,8 @@ internal sealed class CueEditor : Form
     internal Action<Cue> StopPreview { get; set; }
     internal Func<Cue, bool> IsPreviewPlaying { get; set; }
 
-    internal CueEditor(Cue previous, uint suggested, string initialFile = null, string initialName = null, WaveformData initialWaveform = null)
+    internal CueEditor(Cue previous, uint suggested, string initialFile = null, string initialName = null, WaveformData initialWaveform = null,
+        IEnumerable<string> groups = null, string defaultGroup = null)
     {
         string title = previous != null ? "编辑快捷键" : "添加本地音频";
         Text = title + " · MusicCue";
@@ -76,6 +80,28 @@ internal sealed class CueEditor : Form
         loop.Items.AddRange(new object[] { "单次播放", "循环播放" });
         loop.SelectedIndex = previous != null && previous.Loop ? 1 : 0;
         form.Controls.Add(Halves(Group("显示名称 · 可选", displayName), Group("循环方式", loop)));
+        string selectedGroup = AppPreferences.NormalizeGroupName(previous != null ? previous.Group : defaultGroup);
+        groupChoices.Add("");
+        groupSelect.Items.Add(AppPreferences.UngroupedLabel);
+        if (groups != null)
+        {
+            foreach (string raw in groups)
+            {
+                string g = AppPreferences.NormalizeGroupName(raw);
+                if (g.Length == 0 || groupChoices.Exists(existing => AppPreferences.SameGroup(existing, g))) continue;
+                groupChoices.Add(g);
+                groupSelect.Items.Add(g);
+            }
+        }
+        if (selectedGroup.Length > 0 && !groupChoices.Exists(existing => AppPreferences.SameGroup(existing, selectedGroup)))
+        {
+            groupChoices.Add(selectedGroup);
+            groupSelect.Items.Add(selectedGroup);
+        }
+        int selectedGroupIndex = selectedGroup.Length == 0 ? 0 :
+            Math.Max(0, groupChoices.FindIndex(existing => AppPreferences.SameGroup(existing, selectedGroup)));
+        groupSelect.SelectedIndex = selectedGroupIndex;
+        form.Controls.Add(Group("所属分组", groupSelect));
         loop.SelectedIndexChanged += (s, e) => CancelPreview();
         file.Input.TextChanged += (s, e) => { CancelPreview(); ReloadWaveform(); };
         var waveHeading = new Panel { Height = StudioTheme.S(31), Dock = DockStyle.Top, Margin = Padding.Empty };
@@ -420,6 +446,7 @@ internal sealed class CueEditor : Form
         if (!int.TryParse(fadeIn.Input.Text, out inMs) || !int.TryParse(fadeOut.Input.Text, out outMs)) throw new CueException("淡化时间请输入 0 或 50–300 毫秒。");
         return new Cue {
             Name = string.IsNullOrWhiteSpace(displayName.Input.Text) ? null : displayName.Input.Text.Trim(),
+            Group = groupSelect.SelectedIndex > 0 && groupSelect.SelectedIndex < groupChoices.Count ? groupChoices[groupSelect.SelectedIndex] : "",
             Loop = loop.SelectedIndex == 1,
             LocalFile = file.Input.Text,
             StartMilliseconds = from.Value, StopMilliseconds = to,

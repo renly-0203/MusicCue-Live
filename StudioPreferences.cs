@@ -84,6 +84,10 @@ internal sealed partial class CueWindow
         next.PanicKey = draft.PanicKey;
         next.PauseExternalOnPlay = draft.PauseExternalOnPlay;
         next.ResumeExternalAfterPlay = draft.ResumeExternalAfterPlay;
+        next.SpeechDetectionEnabled = draft.SpeechDetectionEnabled;
+        next.SpeechAction = Enum.IsDefined(typeof(SpeechAction), draft.SpeechAction) ? draft.SpeechAction : SpeechAction.Pause;
+        next.SpeechMicDevice = draft.SpeechMicDevice ?? "";
+        next.SpeechSensitivity = VoiceDetectorDsp.ClampSensitivity(draft.SpeechSensitivity);
         next.TopMost = draft.TopMost;
         bool panicChanged = previous.PanicKey != next.PanicKey || previous.PanicModifiers != next.PanicModifiers;
         bool wasRegistered = panicRegistered;
@@ -150,6 +154,8 @@ internal sealed partial class CueWindow
         preferences = next;
         TopMost = next.TopMost;
         if (!next.PauseExternalOnPlay || !next.ResumeExternalAfterPlay) DiscardSuspendedExternal();
+        ResetReportedSpeechError();
+        SyncSpeechMonitor(!next.SpeechDetectionEnabled);
         UpdatePanicButton();
         SetStatus("设置已保存。", false);
     }

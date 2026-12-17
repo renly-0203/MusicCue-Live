@@ -4,6 +4,7 @@ CueTimeFormat.cs
 ModernButton.cs
 HotkeyRecorderBox.cs
 StudioControls.cs
+StudioGroups.cs
 StudioRows.cs
 StudioListHints.cs
 StudioWindow.cs
@@ -30,3 +31,4 @@ UpdateDialog.cs
 SettingsDialog.cs
 AudioUrlImporter.cs
 AudioUrlImportDialog.cs
+VoiceActivityMonitor.cs

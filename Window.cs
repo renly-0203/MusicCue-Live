@@ -108,6 +108,7 @@ internal sealed partial class CueWindow : Form
     private const uint Alt = 1, Ctrl = 2, Shift = 4;
     private readonly CueStore store;
     private readonly Dictionary<int, Cue> bindings = new Dictionary<int, Cue>();
+    private readonly List<int> cueOrder = new List<int>();
     private readonly HashSet<int> enabled = new HashSet<int>();
     private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 45 };
     private readonly LocalPlayer local = new LocalPlayer();
@@ -115,6 +116,11 @@ internal sealed partial class CueWindow : Form
     private readonly Dictionary<int, PlaybackRequest> held = new Dictionary<int, PlaybackRequest>();
     private readonly string settingsDirectory;
     private readonly Func<AudioUrlImporter> createAudioImporter;
+    private readonly Func<IMicrophoneMonitor> createSpeechMonitor;
+    private IMicrophoneMonitor speechMonitor;
+    private readonly System.Diagnostics.Stopwatch speechIdle = new System.Diagnostics.Stopwatch();
+    private const int SpeechIdleReleaseMs = 650;
+    private string reportedSpeechError;
     private AudioRouting routing;
     private SystemMedia external;
     private readonly Queue<PlaybackRequest> requests = new Queue<PlaybackRequest>();
@@ -147,13 +153,17 @@ internal sealed partial class CueWindow : Form
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr window, int id);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
 
-    internal CueWindow(string directory, bool test) : this(directory, test, null) { }
+    internal CueWindow(string directory, bool test) : this(directory, test, null, null) { }
 
     internal CueWindow(string directory, bool test, Func<AudioUrlImporter> createAudioImporter)
+        : this(directory, test, createAudioImporter, null) { }
+
+    internal CueWindow(string directory, bool test, Func<AudioUrlImporter> createAudioImporter, Func<IMicrophoneMonitor> createSpeechMonitor)
     {
         store = new CueStore(directory);
         settingsDirectory = directory;
         this.createAudioImporter = createAudioImporter;
+        this.createSpeechMonitor = createSpeechMonitor ?? (() => new WasapiMicrophoneMonitor());
         preferences = AppPreferences.Load(directory);
         routing = AudioRouting.Load(directory);
         local.SetRouting(routing);
@@ -179,6 +189,7 @@ internal sealed partial class CueWindow : Form
         holdTimer.Tick += (sender, args) => PollHoldKeys();
         local.Finished += failure =>
         {
+            SyncSpeechMonitor();
             SetStatus(failure == null ? "片段播放完毕。" : failure.Message, failure != null);
             ScheduleResumeIfIdle();
         };
@@ -191,6 +202,7 @@ internal sealed partial class CueWindow : Form
             SaveWindowPreferences();
             if (args.CloseReason != CloseReason.UserClosing || exiting)
             {
+                DisposeSpeechMonitor();
                 DiscardSuspendedExternal();
                 return;
             }
@@ -211,8 +223,10 @@ internal sealed partial class CueWindow : Form
             UnregisterPanic();
             timer.Dispose();
             holdTimer.Dispose();
+            DisposeSpeechMonitor();
             local.Dispose();
         };
+        Disposed += (sender, args) => DisposeSpeechMonitor();
     }
 
 
@@ -237,6 +251,7 @@ internal sealed partial class CueWindow : Form
     {
         if (shutdownPending || exiting) return;
         shutdownPending = true;
+        DisposeSpeechMonitor();
         DiscardSuspendedExternal();
         trayMenu.Enabled = false;
         local.Stop();
@@ -260,6 +275,7 @@ internal sealed partial class CueWindow : Form
     internal void ExitApplication()
     {
         exiting = true;
+        DisposeSpeechMonitor();
         DiscardSuspendedExternal();
         CancelPendingStarts();
         local.Stop();
@@ -277,8 +293,44 @@ internal sealed partial class CueWindow : Form
     internal string StatusForTest { get { return status.Text; } }
     internal int BindingCount { get { return bindings.Count; } }
     internal int BindingViewCount { get { return rows.Count; } }
+    internal List<int> OrderedIdsForTest { get { return new List<int>(cueOrder); } }
+    internal List<string> GroupsForTest { get { return new List<string>(preferences.Groups); } }
     internal string LocalFile { get { return local.FilePath; } }
     internal double LocalPosition { get { return local.Position; } }
+
+    private List<Cue> OrderedCues(int excludeId = 0)
+    {
+        var ordered = new List<Cue>(cueOrder.Count);
+        foreach (int id in cueOrder)
+        {
+            Cue cue;
+            if (id != excludeId && bindings.TryGetValue(id, out cue)) ordered.Add(cue);
+        }
+        return ordered;
+    }
+
+    private bool EnsureGroupExists(string group)
+    {
+        string normalized = AppPreferences.NormalizeGroupName(group);
+        if (normalized.Length == 0) return false;
+        if (preferences.Groups.Any(existing => AppPreferences.SameGroup(existing, normalized))) return false;
+        preferences.Groups.Add(normalized);
+        return true;
+    }
+
+    private string CanonicalGroupName(string group)
+    {
+        string normalized = AppPreferences.NormalizeGroupName(group);
+        if (normalized.Length == 0) return "";
+        string existing = preferences.Groups.FirstOrDefault(item => AppPreferences.SameGroup(item, normalized));
+        return existing ?? normalized;
+    }
+
+    private void SavePreferencesQuietly()
+    {
+        try { preferences.Save(settingsDirectory); }
+        catch (Exception) { throw new CueException("无法保存分组设置，请检查程序目录权限。"); }
+    }
 
     private void RestoreBindings()
     {
@@ -291,6 +343,8 @@ internal sealed partial class CueWindow : Form
                 if (cue != null && string.IsNullOrWhiteSpace(cue.LocalFile)) { legacyExternal++; continue; }
                 try { Validate(cue, checkReserved: false, allowUnassigned: true); }
                 catch (CueException) { invalid++; continue; }
+                cue.Group = CanonicalGroupName(cue.Group);
+                EnsureGroupExists(cue.Group);
                 int id = AllocateId();
                 if (!File.Exists(cue.LocalFile)) missing++;
                 else if (cue.Key != 0 && !IsUserDisabled(cue))
@@ -299,6 +353,7 @@ internal sealed partial class CueWindow : Form
                     else conflicts++;
                 }
                 bindings.Add(id, cue);
+                cueOrder.Add(id);
             }
         }
         catch (Exception) { readFailed = true; }
@@ -337,33 +392,40 @@ internal sealed partial class CueWindow : Form
 
     private void OnAudioDragDrop(object sender, DragEventArgs e)
     {
+        DropAudioFiles(e, null);
+    }
+
+    private void DropAudioFiles(DragEventArgs e, string targetGroupOverride)
+    {
         SetDropHint(false);
         if (!CanDropAudio) return;
         string[] files = AudioFileDrop.AllSupported(e.Data);
         if (files.Length == 0) { SetStatus(AudioFileDrop.Unsupported, true); return; }
         var dropped = e.Data.GetData(DataFormats.FileDrop, false) as string[];
         int skipped = dropped == null ? 0 : dropped.Length - files.Length;
+        string targetGroup = targetGroupOverride != null ? CanonicalGroupName(targetGroupOverride) : ActiveGroupForNewCue();
         // Let the shell finish the OLE drop before entering the modal message loop.
         BeginInvoke(new Action(async () => {
             if (!CanDropAudio) return;
-            if (files.Length == 1) await HandleTrayAction(() => Edit(0, files[0]));
-            else await HandleTrayAction(() => SerializePlayback(() => ImportAudioBatch(files, skipped)));
+            if (files.Length == 1) await HandleTrayAction(() => Edit(0, files[0], targetGroup));
+            else await HandleTrayAction(() => SerializePlayback(() => ImportAudioBatch(files, skipped, targetGroup)));
         }));
     }
 
-    private Task ImportAudioBatch(string[] files, int skipped)
+    private Task ImportAudioBatch(string[] files, int skipped, string targetGroup = null)
     {
         var added = new List<int>();
         var used = new HashSet<uint>(bindings.Values.Where(cue => cue.Modifiers == (Ctrl | Alt)).Select(cue => cue.Key));
         int unavailable = 0;
         uint next = 0;
         var keys = Enumerable.Range(112, 24).Concat(Enumerable.Range(96, 10)).Select(key => (uint)key).ToArray();
+        string resolvedGroup = targetGroup != null ? CanonicalGroupName(targetGroup) : ActiveGroupForNewCue();
         try
         {
             foreach (string file in files)
             {
                 int id = AllocateId();
-                var cue = new Cue { LocalFile = file };
+                var cue = new Cue { LocalFile = file, Group = resolvedGroup };
                 while (next < keys.Length)
                 {
                     uint key = keys[next++];
@@ -376,9 +438,10 @@ internal sealed partial class CueWindow : Form
                 }
                 if (!enabled.Contains(id)) { cue.Key = cue.Modifiers = 0; unavailable++; }
                 bindings.Add(id, cue);
+                cueOrder.Add(id);
                 added.Add(id);
             }
-            Save(bindings.OrderBy(pair => pair.Key).Select(pair => pair.Value).ToList());
+            Save(OrderedCues());
         }
         catch
         {
@@ -386,22 +449,24 @@ internal sealed partial class CueWindow : Form
             {
                 if (enabled.Remove(id)) UnregisterHotKey(Handle, id);
                 bindings.Remove(id);
+                cueOrder.Remove(id);
             }
             throw;
         }
         RefreshList(0);
-        SetStatus("已批量添加 " + added.Count + " 条本地音频。" + (unavailable == 0 ? "" : " " + unavailable + " 条待分配热键。") +
+        string groupText = resolvedGroup.Length == 0 ? "" : "（分组：" + resolvedGroup + "）";
+        SetStatus("已批量添加 " + added.Count + " 条本地音频" + groupText + "。" + (unavailable == 0 ? "" : " " + unavailable + " 条待分配热键。") +
             (skipped == 0 ? "" : " 已跳过 " + skipped + " 个文件。"), false);
         return Task.FromResult(0);
     }
 
-    private Task Edit(int id, string initialFile = null)
+    private Task Edit(int id, string initialFile = null, string initialGroup = null)
     {
-        ShowCueEditor(id, initialFile, null);
+        ShowCueEditor(id, initialFile, null, initialGroup);
         return Task.CompletedTask;
     }
 
-    private DialogResult ShowCueEditor(int id, string initialFile, AudioImportResult imported)
+    private DialogResult ShowCueEditor(int id, string initialFile, AudioImportResult imported, string initialGroup = null)
     {
         if (editing || confirmingRemoval || openingSettings || exiting || shutdownPending || IsDisposed || (importingUrl && imported == null))
             return DialogResult.Cancel;
@@ -410,8 +475,11 @@ internal sealed partial class CueWindow : Form
         editing = true;
         try
         {
+            string defaultGroup = previous != null ? CanonicalGroupName(previous.Group) :
+                (initialGroup != null ? CanonicalGroupName(initialGroup) : ActiveGroupForNewCue());
             using (var dialog = new CueEditor(previous, SuggestedKey(), initialFile,
-                imported == null ? null : imported.DisplayName, imported == null ? null : imported.Waveform))
+                imported == null ? null : imported.DisplayName, imported == null ? null : imported.Waveform,
+                preferences.Groups, defaultGroup))
             {
                 dialog.Submit = draft => Commit(draft, id);
                 dialog.Preview = Preview;
@@ -503,6 +571,7 @@ internal sealed partial class CueWindow : Form
     private int CommitCore(Cue draft, int id)
     {
         Validate(draft);
+        draft.Group = CanonicalGroupName(draft.Group);
         if (IsPanicChord(draft.Modifiers, draft.Key)) throw new CueException("此快捷键已用于全局急停。");
         if (bindings.Any(pair => pair.Key != id && SameKey(pair.Value, draft)))
             throw new CueException("这组快捷键已绑定其他音频，请换一组。 ");
@@ -523,6 +592,8 @@ internal sealed partial class CueWindow : Form
             enabled.Remove(registrationId);
         }
         bindings[registrationId] = draft;
+        if (previous == null) cueOrder.Add(registrationId);
+        bool addedGroup = EnsureGroupExists(draft.Group);
         bool newRegistered = false, savedDisabled = false;
         var removed = new List<string>(2);
         try
@@ -541,16 +612,22 @@ internal sealed partial class CueWindow : Form
                     disabledShortcuts.Remove(oldKey)) removed.Add(oldKey);
                 if (removed.Count != 0) { SaveDisabled(); savedDisabled = true; }
             }
-            Save(bindings.OrderBy(pair => pair.Key).Select(pair => pair.Value).ToList());
+            if (addedGroup) SavePreferencesQuietly();
+            Save(OrderedCues());
         }
         catch
         {
+            if (addedGroup) preferences.Groups.Remove(draft.Group);
             if (newRegistered)
             {
                 UnregisterHotKey(Handle, registrationId);
                 enabled.Remove(registrationId);
             }
-            if (previous == null) bindings.Remove(registrationId);
+            if (previous == null)
+            {
+                bindings.Remove(registrationId);
+                cueOrder.Remove(registrationId);
+            }
             else bindings[registrationId] = previous;
             bool rollbackFailed = registrationChanged && wasEnabled && !Register(registrationId, previous);
             if (registrationChanged && wasEnabled && !rollbackFailed) enabled.Add(registrationId);
@@ -596,12 +673,219 @@ internal sealed partial class CueWindow : Form
             try { SaveDisabled(); }
             catch { disabledShortcuts.Add(chord); throw; }
         }
-        try { Save(bindings.Where(pair => pair.Key != id).OrderBy(pair => pair.Key).Select(pair => pair.Value).ToList()); }
+        try { Save(OrderedCues(id)); }
         catch { if (wasDisabled) { disabledShortcuts.Add(chord); SaveDisabled(); } throw; }
         if (enabled.Remove(id)) UnregisterHotKey(Handle, id);
         bindings.Remove(id);
+        cueOrder.Remove(id);
         RefreshList(0);
         SetStatus("已移除所选快捷键。", false);
+    }
+
+    internal Task ReorderCue(int cueId, int targetVisibleIndex)
+    {
+        return SerializePlayback(() => { ReorderCueCore(cueId, targetVisibleIndex); return Task.CompletedTask; });
+    }
+
+    private void ReorderCueCore(int cueId, int targetVisibleIndex)
+    {
+        if (!bindings.ContainsKey(cueId)) return;
+        var visible = VisibleCueIds();
+        int sourceVisible = visible.IndexOf(cueId);
+        if (sourceVisible < 0) return;
+        int clamped = Math.Max(0, Math.Min(visible.Count, targetVisibleIndex));
+        if (clamped == sourceVisible || clamped == sourceVisible + 1) return;
+
+        int oldIndex = cueOrder.IndexOf(cueId);
+        if (oldIndex < 0) return;
+        var previousOrder = new List<int>(cueOrder);
+        cueOrder.RemoveAt(oldIndex);
+        visible.RemoveAt(sourceVisible);
+        int adjustedTarget = clamped > sourceVisible ? clamped - 1 : clamped;
+        int insertIndex;
+        if (visible.Count == 0) insertIndex = cueOrder.Count;
+        else if (adjustedTarget >= visible.Count)
+        {
+            int anchorAfter = cueOrder.IndexOf(visible[visible.Count - 1]);
+            insertIndex = anchorAfter >= 0 ? anchorAfter + 1 : cueOrder.Count;
+        }
+        else
+        {
+            int anchorBefore = cueOrder.IndexOf(visible[adjustedTarget]);
+            insertIndex = anchorBefore >= 0 ? anchorBefore : cueOrder.Count;
+        }
+        cueOrder.Insert(insertIndex, cueId);
+        try { Save(OrderedCues()); }
+        catch
+        {
+            cueOrder.Clear();
+            cueOrder.AddRange(previousOrder);
+            throw;
+        }
+        RefreshList(cueId);
+        SetStatus("已调整「" + SongName(bindings[cueId]) + "」的排列顺序。", false);
+    }
+
+    internal Task MoveCueToGroup(int cueId, string targetGroup)
+    {
+        return SerializePlayback(() => { MoveCueToGroupCore(cueId, targetGroup); return Task.CompletedTask; });
+    }
+
+    private void MoveCueToGroupCore(int cueId, string targetGroup)
+    {
+        Cue cue;
+        if (!bindings.TryGetValue(cueId, out cue)) return;
+        string normalized = CanonicalGroupName(targetGroup);
+        string previousGroup = CanonicalGroupName(cue.Group);
+        if (AppPreferences.SameGroup(previousGroup, normalized)) return;
+        bool addedGroup = EnsureGroupExists(normalized);
+        cue.Group = normalized;
+        try
+        {
+            if (addedGroup) SavePreferencesQuietly();
+            Save(OrderedCues());
+        }
+        catch
+        {
+            cue.Group = previousGroup;
+            if (addedGroup) preferences.Groups.Remove(normalized);
+            throw;
+        }
+        RefreshList(cueId);
+        string dest = normalized.Length == 0 ? AppPreferences.UngroupedLabel : normalized;
+        SetStatus("已将「" + SongName(cue) + "」移入「" + dest + "」。", false);
+    }
+
+    internal Task CreateGroup(string name)
+    {
+        return SerializePlayback(() => { CreateGroupCore(name); return Task.CompletedTask; });
+    }
+
+    private void CreateGroupCore(string name)
+    {
+        string normalized = ValidateGroupName(name, null);
+        preferences.Groups.Add(normalized);
+        try { SavePreferencesQuietly(); }
+        catch
+        {
+            preferences.Groups.Remove(normalized);
+            throw;
+        }
+        activeGroupKind = GroupFilterKind.Custom;
+        activeGroupName = normalized;
+        RefreshList(0);
+        SetStatus("已新建分组「" + normalized + "」。", false);
+    }
+
+    internal Task RenameGroup(string oldName, string newName)
+    {
+        return SerializePlayback(() => { RenameGroupCore(oldName, newName); return Task.CompletedTask; });
+    }
+
+    private void RenameGroupCore(string oldName, string newName)
+    {
+        int index = preferences.Groups.FindIndex(item => AppPreferences.SameGroup(item, oldName));
+        if (index < 0) return;
+        string current = preferences.Groups[index];
+        string normalized = ValidateGroupName(newName, current);
+        if (string.Equals(current, normalized, StringComparison.Ordinal)) return;
+
+        var affected = bindings.Values.Where(cue => AppPreferences.SameGroup(cue.Group, current)).ToList();
+        preferences.Groups[index] = normalized;
+        foreach (var cue in affected) cue.Group = normalized;
+        try
+        {
+            if (affected.Count > 0) Save(OrderedCues());
+            SavePreferencesQuietly();
+        }
+        catch
+        {
+            preferences.Groups[index] = current;
+            foreach (var cue in affected) cue.Group = current;
+            if (affected.Count > 0) try { Save(OrderedCues()); } catch { }
+            throw;
+        }
+        if (activeGroupKind == GroupFilterKind.Custom && AppPreferences.SameGroup(activeGroupName, current))
+            activeGroupName = normalized;
+        RefreshList(0);
+        SetStatus("已将分组「" + current + "」重命名为「" + normalized + "」。", false);
+    }
+
+    internal Task DeleteGroup(string name)
+    {
+        return SerializePlayback(() => { DeleteGroupCore(name); return Task.CompletedTask; });
+    }
+
+    private void DeleteGroupCore(string name)
+    {
+        int index = preferences.Groups.FindIndex(item => AppPreferences.SameGroup(item, name));
+        if (index < 0) return;
+        string removedName = preferences.Groups[index];
+        var affected = bindings.Values.Where(cue => AppPreferences.SameGroup(cue.Group, removedName)).ToList();
+        preferences.Groups.RemoveAt(index);
+        foreach (var cue in affected) cue.Group = "";
+        try
+        {
+            if (affected.Count > 0) Save(OrderedCues());
+            SavePreferencesQuietly();
+        }
+        catch
+        {
+            preferences.Groups.Insert(index, removedName);
+            foreach (var cue in affected) cue.Group = removedName;
+            if (affected.Count > 0) try { Save(OrderedCues()); } catch { }
+            throw;
+        }
+        if (activeGroupKind == GroupFilterKind.Custom && AppPreferences.SameGroup(activeGroupName, removedName))
+        {
+            activeGroupKind = GroupFilterKind.All;
+            activeGroupName = "";
+        }
+        RefreshList(0);
+        SetStatus(affected.Count > 0
+            ? "已删除分组「" + removedName + "」，" + affected.Count + " 条声音已移至「" + AppPreferences.UngroupedLabel + "」。"
+            : "已删除空分组「" + removedName + "」。", false);
+    }
+
+    internal Task ReorderGroup(string draggedGroup, int targetIndex)
+    {
+        return SerializePlayback(() => { ReorderGroupCore(draggedGroup, targetIndex); return Task.CompletedTask; });
+    }
+
+    private void ReorderGroupCore(string draggedGroup, int targetIndex)
+    {
+        int oldIndex = preferences.Groups.FindIndex(item => AppPreferences.SameGroup(item, draggedGroup));
+        if (oldIndex < 0) return;
+        int clamped = Math.Max(0, Math.Min(preferences.Groups.Count, targetIndex));
+        if (clamped == oldIndex || clamped == oldIndex + 1) return;
+        string name = preferences.Groups[oldIndex];
+        int insertIndex = clamped > oldIndex ? clamped - 1 : clamped;
+        preferences.Groups.RemoveAt(oldIndex);
+        preferences.Groups.Insert(insertIndex, name);
+        try { SavePreferencesQuietly(); }
+        catch
+        {
+            preferences.Groups.RemoveAt(insertIndex);
+            preferences.Groups.Insert(oldIndex, name);
+            throw;
+        }
+        RefreshList(0);
+        SetStatus("已调整分组「" + name + "」的位置。", false);
+    }
+
+    private string ValidateGroupName(string raw, string excludeExisting)
+    {
+        string trimmed = (raw ?? "").Trim();
+        if (trimmed.Length == 0) throw new CueException("请输入分组名称。");
+        if (trimmed.Length > AppPreferences.MaxGroupNameLength)
+            throw new CueException("分组名称不能超过 " + AppPreferences.MaxGroupNameLength + " 个字符。");
+        if (AppPreferences.IsReservedGroupName(trimmed))
+            throw new CueException("「" + trimmed + "」为系统保留名称，请换一个名称。");
+        if (preferences.Groups.Any(existing =>
+            (excludeExisting == null || !AppPreferences.SameGroup(existing, excludeExisting)) &&
+            AppPreferences.SameGroup(existing, trimmed)))
+            throw new CueException("已存在同名分组「" + trimmed + "」。");
+        return trimmed;
     }
 
     private void Save(List<Cue> entries)
@@ -869,7 +1153,8 @@ internal sealed partial class CueWindow : Form
             busy = false;
             if (!IsDisposed && !exiting && !shutdownPending)
             {
-                if (local.NeedsPolling) timer.Start();
+                SyncSpeechMonitor();
+                if (NeedsTimerPolling) timer.Start();
                 ScheduleResumeIfIdle();
             }
         }
@@ -893,7 +1178,11 @@ internal sealed partial class CueWindow : Form
             if (!cue.Overlay) paused = await PauseExternalSessions(request, generation);
             if (request.Cancelled || IsDisposed) return;
             started = await local.Restart(cue, () => request.Cancelled);
-            if (started) SetStatus("正在播放  " + SongName(cue) + "  ·  " + StudioTheme.DisplayTime(cue.StartMilliseconds), false);
+            if (started)
+            {
+                SyncSpeechMonitor();
+                SetStatus("正在播放  " + SongName(cue) + "  ·  " + StudioTheme.DisplayTime(cue.StartMilliseconds), false);
+            }
         }
         finally
         {
@@ -998,7 +1287,121 @@ internal sealed partial class CueWindow : Form
     {
         DiscardSuspendedExternal();
         local.FadeStop(40);
+        SyncSpeechMonitor(forceImmediateStop: true);
         CancelPendingStarts();
+    }
+
+    private bool NeedsTimerPolling
+    {
+        get { return local.NeedsPolling || (speechMonitor != null && speechMonitor.IsCapturing); }
+    }
+
+    private void ResetReportedSpeechError()
+    {
+        reportedSpeechError = null;
+    }
+
+    private void SyncSpeechMonitor(bool forceImmediateStop = false)
+    {
+        bool activePlayback = !exiting && !shutdownPending && !IsDisposed && local.IsPlaying;
+        bool wantMonitor = activePlayback && preferences.SpeechDetectionEnabled;
+        if (wantMonitor)
+        {
+            speechIdle.Reset();
+            if (speechMonitor == null)
+            {
+                speechMonitor = createSpeechMonitor();
+                speechMonitor.StateChanged += OnSpeechMonitorStateChanged;
+            }
+            speechMonitor.Configure(preferences.SpeechMicDevice, preferences.SpeechSensitivity);
+            speechMonitor.SetActive(true);
+            ApplySpeechMixFromMonitor();
+            SurfaceSpeechErrorIfNeeded();
+            if (!timer.Enabled) timer.Start();
+            return;
+        }
+
+        local.SetSpeechMode(SpeechMixMode.Normal);
+        if (speechMonitor != null && speechMonitor.IsCapturing)
+        {
+            if (forceImmediateStop || !preferences.SpeechDetectionEnabled || exiting || shutdownPending || IsDisposed)
+            {
+                speechIdle.Reset();
+                speechMonitor.SetActive(false);
+                reportedSpeechError = null;
+            }
+            else if (!speechIdle.IsRunning)
+            {
+                speechIdle.Start();
+            }
+            else if (speechIdle.ElapsedMilliseconds >= SpeechIdleReleaseMs)
+            {
+                speechIdle.Reset();
+                speechMonitor.SetActive(false);
+            }
+        }
+        else
+        {
+            speechIdle.Reset();
+        }
+    }
+
+    private void ApplySpeechMixFromMonitor()
+    {
+        var prefs = preferences;
+        var monitor = speechMonitor;
+        bool suppress = !exiting && !shutdownPending && !IsDisposed && prefs != null && prefs.SpeechDetectionEnabled &&
+            local.IsPlaying && monitor != null && monitor.IsCapturing && monitor.IsSpeaking;
+        SpeechMixMode mode = !suppress ? SpeechMixMode.Normal :
+            (prefs.SpeechAction == SpeechAction.Duck ? SpeechMixMode.Duck : SpeechMixMode.Pause);
+        local.SetSpeechMode(mode);
+    }
+
+    private void OnSpeechMonitorStateChanged()
+    {
+        ApplySpeechMixFromMonitor();
+        if (IsDisposed || exiting || shutdownPending || !IsHandleCreated) return;
+        try { BeginInvoke((MethodInvoker)OnSpeechMonitorUiUpdate); }
+        catch (InvalidOperationException) { }
+    }
+
+    private void OnSpeechMonitorUiUpdate()
+    {
+        if (IsDisposed || exiting || shutdownPending) return;
+        ApplySpeechMixFromMonitor();
+        SurfaceSpeechErrorIfNeeded();
+        if (Visible && WindowState != FormWindowState.Minimized) PollStudioUi();
+    }
+
+    private void SurfaceSpeechErrorIfNeeded()
+    {
+        var monitor = speechMonitor;
+        string error = monitor == null ? null : monitor.ErrorMessage;
+        if (!string.IsNullOrEmpty(error))
+        {
+            if (preferences.SpeechDetectionEnabled && local.IsPlaying && reportedSpeechError != error)
+            {
+                reportedSpeechError = error;
+                SetStatus(error, true);
+            }
+        }
+        else
+        {
+            reportedSpeechError = null;
+        }
+    }
+
+    private void DisposeSpeechMonitor()
+    {
+        speechIdle.Reset();
+        local.SetSpeechMode(SpeechMixMode.Normal);
+        var instance = speechMonitor;
+        speechMonitor = null;
+        if (instance != null)
+        {
+            instance.StateChanged -= OnSpeechMonitorStateChanged;
+            instance.Dispose();
+        }
     }
 
     private void CancelPendingStarts()
@@ -1029,7 +1432,11 @@ internal sealed partial class CueWindow : Form
     {
         if (busy || pollingAudio) return;
         pollingAudio = true;
-        try { local.Poll(); }
+        try
+        {
+            local.Poll();
+            SyncSpeechMonitor();
+        }
         catch (CueException error) { SetStatus(error.Message, true); }
         catch (Exception) { SetStatus("无法读取本地音频状态。", true); }
         finally
@@ -1037,7 +1444,7 @@ internal sealed partial class CueWindow : Form
             pollingAudio = false;
             if (!IsDisposed)
             {
-                if (!local.NeedsPolling) timer.Stop();
+                if (!NeedsTimerPolling) timer.Stop();
                 ScheduleResumeIfIdle();
                 DrainPlaybackRequests();
             }

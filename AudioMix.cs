@@ -105,15 +105,28 @@ internal static class AudioSource
     }
 }
 
+internal enum SpeechMixMode
+{
+    Normal = 0,
+    Pause = 1,
+    Duck = 2
+}
+
 internal sealed class AudioVoice : IDisposable
 {
     internal const int Rate = 48000;
+    internal const double DuckRatio = 0.20;
+    private const double PauseFadeDownStep = 1.0 / (0.085 * Rate);
+    private const double PauseFadeUpStep = 1.0 / (0.200 * Rate);
+    private const double DuckFadeDownStep = (1.0 - DuckRatio) / (0.090 * Rate);
+    private const double DuckFadeUpStep = (1.0 - DuckRatio) / (0.240 * Rate);
     internal readonly Cue Cue;
     private readonly SharedAudioStream source;
     private SharedAudioStream.Cursor cursor;
     private readonly long frames;
     private readonly long fadeIn, fadeOut;
     private long position;
+    private double speechGain = 1.0;
     private int releaseFrames = -1;
     private int releaseProgress;
     private int panicFrames = -1;
@@ -122,13 +135,14 @@ internal sealed class AudioVoice : IDisposable
     private double panicStart = 1;
     private volatile bool ended;
 
-    internal AudioVoice(Cue cue, SharedAudioStream source)
+    internal AudioVoice(Cue cue, SharedAudioStream source, SpeechMixMode initialSpeech = SpeechMixMode.Normal)
     {
         Cue = cue;
         this.source = source;
         frames = source.Frames;
         fadeIn = Math.Min(frames / 2, cue.FadeInMs * Rate / 1000);
         fadeOut = Math.Min(frames / 2, cue.FadeOutMs * Rate / 1000);
+        speechGain = initialSpeech == SpeechMixMode.Pause ? 0.0 : (initialSpeech == SpeechMixMode.Duck ? DuckRatio : 1.0);
         cursor = source.Attach();
     }
 
@@ -144,12 +158,23 @@ internal sealed class AudioVoice : IDisposable
     internal void Release(int milliseconds) { Interlocked.CompareExchange(ref releaseFrames, milliseconds * Rate / 1000, -1); }
     internal void FadeStop(int milliseconds) { Interlocked.CompareExchange(ref panicFrames, milliseconds * Rate / 1000, -1); }
 
-    internal int Read(float[] buffer, int samples)
+    internal int Read(float[] buffer, int samples, SpeechMixMode speechMode = SpeechMixMode.Normal)
     {
         if (!source.Started || samples < 2) return 0;
         long remaining = source.Loop ? long.MaxValue : frames - Volatile.Read(ref position);
         int releaseLength = Volatile.Read(ref releaseFrames);
         int panicLength = Volatile.Read(ref panicFrames);
+        bool stopping = panicLength >= 0 || releaseLength >= 0;
+        if (stopping && speechGain <= 0.0001)
+        {
+            ended = true;
+            return 0;
+        }
+        if (!stopping && speechMode == SpeechMixMode.Pause && speechGain <= 0.0001)
+        {
+            speechGain = 0.0;
+            return 0;
+        }
         if (panicLength >= 0)
         {
             if (panicProgress == 0)
@@ -165,14 +190,36 @@ internal sealed class AudioVoice : IDisposable
             remaining = Math.Min(remaining, panicDuration - panicProgress);
         }
         else if (releaseLength >= 0) remaining = Math.Min(remaining, releaseLength - releaseProgress);
+        else if (speechMode == SpeechMixMode.Pause)
+        {
+            int pauseRampFrames = Math.Max(1, (int)Math.Ceiling(speechGain / PauseFadeDownStep));
+            remaining = Math.Min(remaining, pauseRampFrames);
+        }
         if (remaining <= 0 || ended) { ended = true; return 0; }
         int want = (int)Math.Min(samples / 2, remaining) * 2;
         long start;
         int read = source.Read(cursor, buffer, want, out start);
         for (int i = 0; i < read; i += 2)
         {
+            if (!stopping)
+            {
+                if (speechMode == SpeechMixMode.Pause)
+                {
+                    speechGain = Math.Max(0.0, speechGain - PauseFadeDownStep);
+                }
+                else if (speechMode == SpeechMixMode.Duck)
+                {
+                    if (speechGain > DuckRatio) speechGain = Math.Max(DuckRatio, speechGain - DuckFadeDownStep);
+                    else if (speechGain < DuckRatio) speechGain = Math.Min(DuckRatio, speechGain + PauseFadeUpStep);
+                }
+                else if (speechGain < 1.0)
+                {
+                    double upStep = speechGain < DuckRatio ? PauseFadeUpStep : DuckFadeUpStep;
+                    speechGain = Math.Min(1.0, speechGain + upStep);
+                }
+            }
             long at = start + i / 2;
-            double gain = Cue.VolumePercent / 100.0;
+            double gain = (Cue.VolumePercent / 100.0) * speechGain;
             if (fadeIn > 0 && at < fadeIn) gain *= (double)at / fadeIn;
             if (!source.Loop && fadeOut > 0 && frames - at <= fadeOut) gain *= (double)(frames - at - 1) / fadeOut;
             if (panicLength >= 0) gain *= panicStart * (panicDuration - panicProgress - i / 2 - 1) / panicDuration;
@@ -180,6 +227,7 @@ internal sealed class AudioVoice : IDisposable
             buffer[i] *= (float)gain;
             buffer[i + 1] *= (float)gain;
         }
+        if (!stopping && speechMode == SpeechMixMode.Pause && speechGain < 0.0001) speechGain = 0.0;
         long next = start + read / 2;
         Volatile.Write(ref position, next);
         if (panicLength >= 0) panicProgress += read / 2;
@@ -205,10 +253,14 @@ internal sealed class AudioMix : ISampleProvider, IDisposable
     private readonly List<AudioVoice> retired = new List<AudioVoice>();
     private bool rendering;
     private int generation;
+    private int speechMode;
     private float[] scratch = new float[0];
     private HashSet<Cue> failures;
     private static readonly WaveFormat Format = WaveFormat.CreateIeeeFloatWaveFormat(AudioVoice.Rate, 2);
     public WaveFormat WaveFormat { get { return Format; } }
+
+    internal SpeechMixMode SpeechMode { get { return (SpeechMixMode)Volatile.Read(ref speechMode); } }
+    internal void SetSpeechMode(SpeechMixMode mode) { Volatile.Write(ref speechMode, (int)mode); }
 
     internal static bool Same(Cue a, Cue b) { return a.Key == b.Key && a.Modifiers == b.Modifiers; }
     internal bool IsPlaying(Cue cue) { lock (gate) return voices.Any(v => v.Playing && Same(v.Cue, cue)); }
@@ -240,13 +292,14 @@ internal sealed class AudioMix : ISampleProvider, IDisposable
             }
             try
             {
+                SpeechMixMode activeSpeech = (SpeechMixMode)Volatile.Read(ref speechMode);
                 for (int index = renderVoices.Count - 1; index >= 0; index--)
                 {
                     var voice = renderVoices[index];
                     Exception readFailure = null;
                     try
                     {
-                        int read = voice.Read(scratch, count);
+                        int read = voice.Read(scratch, count, activeSpeech);
                         for (int i = 0; i < read; i++) buffer[offset + i] += scratch[i];
                         if (!voice.Ended) continue;
                     }
